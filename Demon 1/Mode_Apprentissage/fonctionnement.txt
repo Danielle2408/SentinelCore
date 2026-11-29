@@ -38,6 +38,16 @@ Exemple : après une période active, tu peux ouvrir la base et voir la date, la
 
 Le bouton « Paramètres » permet de choisir la durée des périodes de mesure (10 à 60 secondes), le délai d’arrêt après inactivité (30 à 900 secondes) et la durée de conservation des applications/ressources (1 à 90 jours, 30 par défaut). L’historique de contexte est aussi plafonné à 20 000 périodes par profil. Ces changements s’appliquent au prochain démarrage. « Arrêter » met fin à la collecte; les périodes encore dans leur délai de conservation restent dans la base. Fermer l’application demande si la collecte doit être arrêtée.
 
+7. Vérifier l’origine des entrées et protéger le profil
+
+Pendant la collecte, D1 demande à Windows si des frappes ou mouvements de souris ont été générés par une fonction d’automatisation. Il n’enregistre que des compteurs, sans lire ni conserver les lettres tapées ou les coordonnées. Si une période contient des entrées injectées, D1 l’écarte et transmet à D3 un signal « automatisation » pour qu’il le rapproche des autres alertes.
+
+Exemple : si un script fait bouger la souris et tape rapidement, la période ne sert pas à apprendre que ce rythme appartient au propriétaire. La page indique les compteurs observés et le signal transmis.
+
+Si les indicateurs Windows ne sont pas disponibles, ou si la période s’écarte fortement des habitudes, D1 ne l’ajoute pas au profil. Une période écartée ne gèle pas le profil à elle seule; D1 garde cette décision pour une menace confirmée par le système de sécurité.
+
+Cette vérification reconnaît certains événements injectés par les API Windows; elle ne prouve pas à elle seule qu’une personne est derrière un clavier. Un périphérique spécialisé ou une prise de contrôle à distance peut nécessiter une analyse différente. D1 fournit un indice à D3, il ne bloque pas de programme tout seul.
+
 Exemple : avec une inactivité réglée à 90 secondes, le collecteur s’arrête si Windows ne reçoit aucune entrée clavier/souris pendant 90 secondes. Avec une conservation de 7 jours, les anciens résumés d’applications disparaissent après une semaine; aucun texte tapé n’a jamais été gardé.
 
 7. Reconnaissance et limites

@@ -26,10 +26,10 @@ public sealed class Demon1LearningControl : UserControl
     private readonly Label _progress = new() { AutoSize = true };
     private readonly Label _measures = new() { AutoSize = true, MaximumSize = new Size(720, 0) };
     private readonly Label _context = new() { AutoSize = true, MaximumSize = new Size(720, 0) };
-    private readonly TextBox _log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill };
+    private readonly TextBox _log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, WordWrap = true, Font = new Font("Segoe UI", 10) };
     private readonly ComboBox _profileSelector = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 150, Height = 36, Margin = new Padding(4) };
-    private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 1000 };
-    private readonly System.Windows.Forms.Timer _telemetry = new() { Interval = 1000 };
+    private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 3000 };
+    private readonly System.Windows.Forms.Timer _telemetry = new() { Interval = 5000 };
     private readonly System.Windows.Forms.Timer _pipeReconnect = new() { Interval = 5000 };
     private readonly string _sessionId = Process.GetCurrentProcess().SessionId.ToString();
     private InterDaemonPipeClient? _pipeClient;
@@ -45,6 +45,8 @@ public sealed class Demon1LearningControl : UserControl
     private bool _sessionNotificationsRegistered;
     private IntPtr _registeredSessionHandle;
     private bool _firstVisibleInitializationCompleted;
+    private DateTimeOffset? _lastDisplayedContextAtUtc;
+    private DateTimeOffset? _lastDisplayedAssessmentAtUtc;
     private IWin32Window? _dialogOwner;
     private readonly object _visualServiceGate = new();
     private Process? _worker;
@@ -68,6 +70,7 @@ public sealed class Demon1LearningControl : UserControl
         buttons.Controls.Add(new Label { Text = "Profil :", AutoSize = true, Padding = new Padding(4, 12, 0, 0) });
         buttons.Controls.Add(_profileSelector);
         RefreshProfiles();
+        _profileSelector.SelectedIndexChanged += (_, _) => PersistSelectedProfile();
         buttons.Controls.Add(Button("Démarrer avec le mot de passe maître", StartWithPassword, 270));
         buttons.Controls.Add(Button("Arrêter", StopLearning, 100));
         buttons.Controls.Add(Button("Voir la base", ShowDatabase, 120));
@@ -82,7 +85,7 @@ public sealed class Demon1LearningControl : UserControl
         statePanel.Controls.Add(_state); statePanel.Controls.Add(_progress); statePanel.Controls.Add(_measures); statePanel.Controls.Add(_context);
         root.Controls.Add(statePanel, 0, 2);
         root.Controls.Add(_log, 0, 3);
-        root.Controls.Add(new Label { Text = "Aucune collecte ne commence à l’ouverture. Une authentification et une confirmation sont nécessaires à chaque démarrage.", AutoSize = true, ForeColor = Color.DimGray, Padding = new Padding(0, 10, 0, 0) }, 0, 4);
+        root.Controls.Add(new Label { Text = "Après l’authentification du propriétaire, le bouton global « Démarrer la protection » active aussi l’apprentissage D1. Depuis cette page, le démarrage séparé demande une confirmation.", AutoSize = true, ForeColor = Color.DimGray, Padding = new Padding(0, 10, 0, 0) }, 0, 4);
         Controls.Add(root);
         _refresh.Tick += (_, _) => RefreshStatus();
         _telemetry.Tick += async (_, _) =>
@@ -172,11 +175,40 @@ public sealed class Demon1LearningControl : UserControl
     public void SetDialogOwner(IWin32Window? owner) => _dialogOwner = owner;
 
     /// <summary>Reports whether the separately authorized learning worker is still running.</summary>
-    public bool IsLearningActive => IsRunning();
+    public bool IsLearningActive => IsRunning() || IsFreshCollectorActive();
 
     /// <summary>Reports whether D1 currently has a live, handshaken local channel to D3.</summary>
     public bool IsConnectedToDemon3 => _pipeClient?.IsConnectedToServer == true;
     public string SelectedProfileId => _profileSelector.SelectedItem?.ToString() ?? "PROFIL_1";
+
+    /// <summary>Starts baseline learning after the host has already authenticated the owner.</summary>
+    public bool StartAfterHostAuthentication()
+    {
+        if (!_auth.IsAuthenticatedInThisProcess)
+        {
+            Append("Démarrage refusé : le propriétaire doit d’abord s’authentifier dans le Centre.");
+            return false;
+        }
+        if (IsLearningActive)
+        {
+            Append("L’apprentissage D1 est déjà actif pour cette session.");
+            return true;
+        }
+        StartWorker();
+        return IsRunning();
+    }
+
+    private bool IsFreshCollectorActive()
+    {
+        var statusPath = Path.Combine(_dataRoot, "status.json");
+        if (!File.Exists(statusPath) || DateTime.UtcNow - File.GetLastWriteTimeUtc(statusPath) > TimeSpan.FromSeconds(12)) return false;
+        try
+        {
+            using var status = JsonDocument.Parse(File.ReadAllText(statusPath));
+            return status.RootElement.TryGetProperty("active", out var active) && active.ValueKind == JsonValueKind.True;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return false; }
+    }
 
     /// <summary>
     /// Must be called by a host before disposing the control during application shutdown.
@@ -254,8 +286,15 @@ public sealed class Demon1LearningControl : UserControl
 
     private void StartWorker()
     {
+        if (IsRunning())
+        {
+            Append("Le collecteur D1 est déjà actif. Cette page se rattache à son état existant; aucun second collecteur n’est lancé.");
+            RefreshStatus();
+            return;
+        }
         try
         {
+            PersistSelectedProfile();
             Directory.CreateDirectory(_dataRoot);
             var stopPath = Path.Combine(_dataRoot, "stop.signal"); if (File.Exists(stopPath)) File.Delete(stopPath);
             var ticketPath = Path.Combine(_dataRoot, "auth-ticket-" + Guid.NewGuid().ToString("N") + ".bin");
@@ -279,23 +318,69 @@ public sealed class Demon1LearningControl : UserControl
         try
         {
             File.WriteAllText(Path.Combine(_dataRoot, "stop.signal"), "stop");
-            if (!_worker!.WaitForExit(5000)) { _worker.Kill(entireProcessTree: true); _worker.WaitForExit(3000); }
-            Append("Collecte arrêtée; les périodes enregistrées restent dans la base."); RefreshStatus();
+            var ownWorker = _worker;
+            if (ownWorker is { HasExited: false } && !ownWorker.WaitForExit(5000))
+            {
+                Append("Le collecteur n’a pas confirmé l’arrêt dans les 5 secondes; il reste surveillé et aucun second collecteur ne sera lancé.");
+                RefreshStatus();
+                return;
+            }
+            if (ownWorker is null)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (IsRunning() && DateTime.UtcNow < deadline) Thread.Sleep(200);
+            }
+            if (IsRunning()) Append("Arrêt demandé au collecteur déjà actif. Il reste affiché comme actif tant qu’il n’a pas confirmé son arrêt.");
+            else Append("Collecte arrêtée; les périodes enregistrées restent dans la base.");
+            RefreshStatus();
         }
         catch (Exception ex) { Append("Erreur à l’arrêt : " + ex.Message); }
     }
 
-    private bool IsRunning() => _worker is { HasExited: false };
+    private bool IsRunning()
+    {
+        if (_worker is { HasExited: false }) return true;
+        var path = Path.Combine(_dataRoot, "status.json");
+        if (!File.Exists(path)) return false;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var json = document.RootElement;
+            if (!json.TryGetProperty("active", out var active) || active.ValueKind != System.Text.Json.JsonValueKind.True
+                || !json.TryGetProperty("collectorProcessId", out var pidValue) || !pidValue.TryGetInt32(out var pid)
+                || !json.TryGetProperty("updatedLocal", out var updatedValue)
+                || !DateTime.TryParse(updatedValue.GetString(), out var updated)
+                || (DateTime.Now - updated).Duration() > TimeSpan.FromSeconds(30)) return false;
+            using var collector = Process.GetProcessById(pid);
+            return !collector.HasExited;
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or ArgumentException
+            or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
+    }
 
     private void RefreshStatus()
     {
-        var active = IsRunning(); _state.Text = active ? "ÉTAT : APPRENTISSAGE ACTIF" : "ÉTAT : ARRÊTÉ"; _state.ForeColor = active ? Color.DarkGreen : Color.DimGray;
+        var active = IsRunning(); _state.Text = active ? "ÉTAT : APPRENTISSAGE ACTIF · instance existante suivie" : "ÉTAT : ARRÊTÉ"; _state.ForeColor = active ? Color.DarkGreen : Color.DimGray;
         var path = Path.Combine(_dataRoot, "status.json"); if (!File.Exists(path)) return;
         try
         {
             using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path)); var json = doc.RootElement;
             _progress.Text = $"Profil : {LearningLabels.State(Value(json, "State"))} | périodes acceptées : {Value(json, "AcceptedWindows")} | jours : {Value(json, "DistinctDays")} | calibration : {Value(json, "CalibrationProgressPercent")}%";
             _measures.Text = "Mesures de la dernière période : " + (json.TryGetProperty("latestMeasures", out var measures) ? string.Join(" · ", measures.EnumerateObject().Select(x => $"{LearningLabels.Feature(x.Name)} : {x.Value}")) : "en attente");
+            if (json.TryGetProperty("InputHooksAvailable", out var hooksAvailable)
+                && hooksAvailable.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+            {
+                var injectedKeys = json.TryGetProperty("InjectedKeyboardEvents", out var injectedKeyCount) ? injectedKeyCount.ToString() : "0";
+                var injectedMouse = json.TryGetProperty("InjectedMouseEvents", out var injectedMouseCount) ? injectedMouseCount.ToString() : "0";
+                var physicalKeys = json.TryGetProperty("HumanKeyboardEvents", out var physicalKeyCount) ? physicalKeyCount.ToString() : "0";
+                var physicalMouse = json.TryGetProperty("HumanMouseEvents", out var physicalMouseCount) ? physicalMouseCount.ToString() : "0";
+                _measures.Text += hooksAvailable.GetBoolean()
+                    ? $"\nOrigine observée par Windows : {physicalKeys} frappe(s) et {physicalMouse} mouvement(s)/clic(s) non injecté(s); {injectedKeys} frappe(s) et {injectedMouse} mouvement(s)/clic(s) injecté(s)."
+                    : "\nOrigine clavier/souris indisponible : l’apprentissage des fenêtres est suspendu par sécurité.";
+                if (!hooksAvailable.GetBoolean() && json.TryGetProperty("InputHookError", out var hookError)
+                    && hookError.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(hookError.GetString()))
+                    _measures.Text += " Détail : " + hookError.GetString();
+            }
             if (json.TryGetProperty("latestContext", out var context) && context.ValueKind == System.Text.Json.JsonValueKind.Object)
             {
                 var app = context.TryGetProperty("ApplicationName", out var appName) ? appName.GetString() : "—";
@@ -304,6 +389,32 @@ public sealed class Demon1LearningControl : UserControl
                 var cpu = context.TryGetProperty("ForegroundCpuPercent", out var cpuValue) && cpuValue.ValueKind == System.Text.Json.JsonValueKind.Number ? $"{cpuValue.GetDouble():0.0}%" : "indisponible";
                 var memory = context.TryGetProperty("ForegroundMemoryMiB", out var memoryValue) && memoryValue.ValueKind == System.Text.Json.JsonValueKind.Number ? $"{memoryValue.GetDouble():0} Mio" : "indisponible";
                 _context.Text = $"Contexte appris : {app}, ~{seconds}s au premier plan vers {hour}h; CPU du programme {cpu}; mémoire {memory}. Nom de fenêtre et contenu non collectés.";
+                if (context.TryGetProperty("ObservedAtUtc", out var observedValue)
+                    && observedValue.TryGetDateTimeOffset(out var observedAt)
+                    && _lastDisplayedContextAtUtc != observedAt)
+                {
+                    _lastDisplayedContextAtUtc = observedAt;
+                    var keys = json.TryGetProperty("KeyPresses", out var keyValue) ? keyValue.ToString() : "0";
+                    var moves = json.TryGetProperty("MouseMoves", out var moveValue) ? moveValue.ToString() : "0";
+                    var clicks = json.TryGetProperty("Clicks", out var clickValue) ? clickValue.ToString() : "0";
+                    var state = json.TryGetProperty("State", out var stateValue) ? LearningLabels.State(stateValue.ToString()) : "apprentissage en cours";
+                    Append($"Activité observée à {observedAt.ToLocalTime():HH:mm:ss} : {app} au premier plan environ {seconds}s; {keys} frappe(s), {moves} mouvement(s) de souris et {clicks} clic(s). État du profil : {state}.");
+                }
+            }
+            if (json.TryGetProperty("behaviorAssessment", out var assessment)
+                && assessment.ValueKind == System.Text.Json.JsonValueKind.Object
+                && assessment.TryGetProperty("ObservedAtUtc", out var assessmentAtValue)
+                && assessmentAtValue.TryGetDateTimeOffset(out var assessmentAt)
+                && _lastDisplayedAssessmentAtUtc != assessmentAt)
+            {
+                _lastDisplayedAssessmentAtUtc = assessmentAt;
+                var syntheticInput = assessment.TryGetProperty("ReasonCodes", out var reasonCodes)
+                    && reasonCodes.ValueKind == System.Text.Json.JsonValueKind.Array
+                    && reasonCodes.EnumerateArray().Any(x => x.GetString() == "SYNTHETIC_INPUT_DETECTED");
+                var summary = syntheticInput ? "D1 a détecté une entrée générée par logiciel; la période a été écartée et le signal d’automatisation transmis à D3."
+                    : json.TryGetProperty("behaviorSummary", out var summaryValue)
+                        ? summaryValue.GetString() : "D1 a comparé l’activité au profil appris.";
+                Append(summary ?? "D1 a comparé l’activité au profil appris.");
             }
             var note = Value(json, "note"); if (!string.IsNullOrWhiteSpace(note)) _measures.Text += "\nNote : " + note;
         }
@@ -344,7 +455,7 @@ public sealed class Demon1LearningControl : UserControl
         {
             var profileId = _profileSelector.SelectedItem?.ToString() ?? "PROFIL_1";
             using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), _settings.ContextRetentionDays);
-            var samples = repository.ReadRecentContextActivity(_sid, profileId, 20000);
+            var samples = repository.ReadRecentContextActivity(_sid, profileId, 5000);
             var habits = ContextActivityAnalysis.BuildApplicationHabits(samples).Select(x => new
             {
                 Application = x.ApplicationName,
@@ -528,7 +639,7 @@ public sealed class Demon1LearningControl : UserControl
             if (observedAt > _lastPublishedContextAt)
             {
         using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), _settings.ContextRetentionDays);
-                var observations = repository.ReadRecentContextActivity(_sid, profileId, 20000);
+                var observations = repository.ReadRecentContextActivity(_sid, profileId, 5000);
                 var payload = BehaviorProfileValidator.ToUserContextPayload(observations, _sessionId);
                 if (payload is null) return;
                 await client.SendAsync("USER_CONTEXT", Guid.NewGuid().ToString("D"), payload,
@@ -597,7 +708,7 @@ public sealed class Demon1LearningControl : UserControl
                 if (!string.IsNullOrWhiteSpace(profileId))
                 {
                     using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), _settings.ContextRetentionDays);
-                    context = BehaviorProfileValidator.ToUserContextPayload(repository.ReadRecentContextActivity(_sid, profileId, 20000), _sessionId);
+                    context = BehaviorProfileValidator.ToUserContextPayload(repository.ReadRecentContextActivity(_sid, profileId, 5000), _sessionId);
                 }
                 var sessionContext = WindowsInteractiveSessionContext.Capture(_sessionLockStateKnown, _sessionLocked);
                 var observedAt = DateTimeOffset.UtcNow;
@@ -710,9 +821,35 @@ public sealed class Demon1LearningControl : UserControl
         var previous = _profileSelector.SelectedItem?.ToString();
         _profileSelector.Items.Clear();
         for (var i = 1; i <= _settings.ProfileCount; i++) _profileSelector.Items.Add($"PROFIL_{i}");
-        var index = previous is null ? 0 : _profileSelector.Items.IndexOf(previous);
+        var preferred = previous ?? _settings.ActiveProfileId;
+        var index = _profileSelector.Items.IndexOf(preferred);
         _profileSelector.SelectedIndex = index >= 0 ? index : 0;
     }
 
-    private void Append(string message) => _log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
+    private void PersistSelectedProfile()
+    {
+        var selected = _profileSelector.SelectedItem?.ToString();
+        if (!LearningSettings.IsConfiguredProfile(selected, _settings.ProfileCount)
+            || StringComparer.Ordinal.Equals(selected, _settings.ActiveProfileId)) return;
+        _settings = _settings with { ActiveProfileId = selected! };
+        try
+        {
+            _settings.Save(_dataRoot);
+            Append($"Profil actif mémorisé : {selected}. Il sera repris par la collecte de fond; l’identité n’est pas devinée automatiquement.");
+        }
+        catch (Exception ex) { Append($"Profil actif non mémorisé : {ex.GetType().Name}."); }
+    }
+
+    private void Append(string message)
+    {
+        const int maximumCharacters = 60_000;
+        _log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
+        if (_log.TextLength <= maximumCharacters) return;
+        var removeCount = _log.TextLength - maximumCharacters;
+        var nextLine = _log.Text.IndexOf(Environment.NewLine, removeCount, StringComparison.Ordinal);
+        _log.Select(0, nextLine >= 0 ? nextLine + Environment.NewLine.Length : removeCount);
+        _log.SelectedText = string.Empty;
+        _log.SelectionStart = _log.TextLength;
+        _log.ScrollToCaret();
+    }
 }

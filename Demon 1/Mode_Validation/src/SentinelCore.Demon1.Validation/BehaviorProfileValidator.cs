@@ -44,6 +44,11 @@ public sealed record ApplicationContextSignal(
     [property: JsonPropertyName("memoryMiB")] double? MemoryMiB,
     [property: JsonPropertyName("systemMemoryUsedPercent")] double? SystemMemoryUsedPercent,
     [property: JsonPropertyName("sampleCount")] int SampleCount,
+    [property: JsonPropertyName("cpuBaselineMedianPercent")] double? CpuBaselineMedianPercent,
+    [property: JsonPropertyName("memoryBaselineMedianMiB")] double? MemoryBaselineMedianMiB,
+    [property: JsonPropertyName("resourceSampleCount")] int ResourceSampleCount,
+    [property: JsonPropertyName("cpuAboveApplicationHabit")] bool? CpuAboveApplicationHabit,
+    [property: JsonPropertyName("memoryAboveApplicationHabit")] bool? MemoryAboveApplicationHabit,
     [property: JsonPropertyName("reasonCode")] string ReasonCode);
 
 /// <summary>Payload only; the Demon 3 host adds the common message envelope/IDs and transports it.</summary>
@@ -82,7 +87,7 @@ public sealed class BehaviorProfileValidator
     private const int SamplesForFullMaturity = 60;
 
     public BehaviorDeviationPayload? ToDemon3Payload(BehaviorAssessment assessment, string sid, string sessionId,
-        IReadOnlyList<ContextActivityObservation>? recentContext = null)
+        IReadOnlyList<ContextActivityObservation>? recentContext = null, string inputOrigin = "NOT_PROVIDED")
     {
         ArgumentNullException.ThrowIfNull(assessment);
         if (!assessment.ShouldNotifyDemon3) return null;
@@ -94,8 +99,15 @@ public sealed class BehaviorProfileValidator
         return new BehaviorDeviationPayload(1, assessment.ObservedAtUtc, sid, sessionId,
             assessment.OperatorAssessment.ToString(), assessment.DeviationPercent, assessment.Confidence,
             assessment.IsEmpiricallyValidated ? "VALIDATED" : "UNVALIDATED",
-            new BehaviorDeviationSignals(keyboardScore, mouseScore, keyboard.Length, mouse.Length, ApplicationContext: contextSignal),
+            new BehaviorDeviationSignals(keyboardScore, mouseScore, keyboard.Length, mouse.Length, InputOrigin: inputOrigin, ApplicationContext: contextSignal),
             assessment.ReasonCodes, [], assessment.ObservedAtUtc.AddSeconds(30));
+    }
+
+    public static BehaviorAssessment BuildInjectedInputAssessment(LearningState state, DateTimeOffset? observedAtUtc = null)
+    {
+        var at = observedAtUtc ?? DateTimeOffset.UtcNow;
+        return new(at, OperatorAssessment.INCONCLUSIVE, null, 0, state, false, true,
+            ["SYNTHETIC_INPUT_DETECTED", "INPUT_ORIGIN_NOT_HUMAN"], []);
     }
 
     /// <summary>Summarizes foreground activity against recent learned samples. This is context, not a safety verdict.</summary>
@@ -110,18 +122,45 @@ public sealed class BehaviorProfileValidator
         if (now - latest.ObservedAtUtc > TimeSpan.FromMinutes(5)) return null;
         var history = ordered.Skip(1).Where(x => latest.ObservedAtUtc - x.ObservedAtUtc <= TimeSpan.FromDays(90)).ToArray();
         var appHistory = history.Where(x => StringComparer.OrdinalIgnoreCase.Equals(x.ApplicationName, latest.ApplicationName)).ToArray();
+        var cpuHistory = appHistory.Where(x => x.ForegroundCpuPercent is { } value && double.IsFinite(value)).Select(x => x.ForegroundCpuPercent!.Value).ToArray();
+        var memoryHistory = appHistory.Where(x => x.ForegroundMemoryMiB is { } value && double.IsFinite(value)).Select(x => x.ForegroundMemoryMiB!.Value).ToArray();
+        var cpuMedian = Median(cpuHistory);
+        var memoryMedian = Median(memoryHistory);
+        var cpuAboveHabit = CompareAboveRobustBaseline(latest.ForegroundCpuPercent, cpuHistory, 20, 25, .75);
+        var memoryAboveHabit = CompareAboveRobustBaseline(latest.ForegroundMemoryMiB, memoryHistory, 20, 256, .50);
         var matureProfile = history.Length >= 30;
         var seenInHistory = appHistory.Length > 0 ? true : matureProfile ? false : (bool?)null;
         var hourCount = appHistory.Count(x => Math.Abs(x.LocalHour - latest.LocalHour) <= 1
             || Math.Abs(x.LocalHour - latest.LocalHour) >= 23);
         var commonHour = appHistory.Length >= 3 ? hourCount >= Math.Ceiling(appHistory.Length * 0.25) : (bool?)null;
-        var reason = !matureProfile ? "APPLICATION_HISTORY_INSUFFICIENT"
+        var reason = cpuAboveHabit == true || memoryAboveHabit == true ? "APPLICATION_RESOURCE_USAGE_ABOVE_HABIT"
+            : !matureProfile ? "APPLICATION_HISTORY_INSUFFICIENT"
             : seenInHistory == false ? "APPLICATION_NOT_SEEN_IN_PROFILE"
             : appHistory.Length < 3 ? "APPLICATION_HOUR_HISTORY_INSUFFICIENT"
             : commonHour == true ? "APPLICATION_AND_HOUR_SEEN_IN_PROFILE" : "APPLICATION_SEEN_AT_UNUSUAL_HOUR";
         return new(latest.ProfileId, latest.ObservedAtUtc, Math.Max(0, (int)(now - latest.ObservedAtUtc).TotalSeconds), latest.ApplicationName,
             latest.ForegroundSeconds, latest.LocalHour, latest.LocalDayOfWeek, seenInHistory, commonHour,
-            latest.ForegroundCpuPercent, latest.ForegroundMemoryMiB, latest.SystemMemoryUsedPercent, history.Length, reason);
+            latest.ForegroundCpuPercent, latest.ForegroundMemoryMiB, latest.SystemMemoryUsedPercent, history.Length,
+            cpuMedian, memoryMedian, Math.Min(cpuHistory.Length, memoryHistory.Length), cpuAboveHabit, memoryAboveHabit, reason);
+    }
+
+    private static bool? CompareAboveRobustBaseline(double? current, double[] history, int minimumSamples,
+        double absoluteFloor, double relativeFloor)
+    {
+        if (current is null || !double.IsFinite(current.Value) || history.Length < minimumSamples) return null;
+        var median = Median(history);
+        var mad = Median(history.Select(x => Math.Abs(x - median)).ToArray());
+        var robustSpread = 1.4826 * Math.Max(0, mad);
+        var tolerance = Math.Max(absoluteFloor, Math.Max(robustSpread * 3, Math.Abs(median) * relativeFloor));
+        return current.Value > median + tolerance;
+    }
+
+    private static double Median(double[] values)
+    {
+        if (values.Length == 0) return 0;
+        var sorted = values.Order().ToArray();
+        return sorted.Length % 2 == 1 ? sorted[sorted.Length / 2]
+            : (sorted[sorted.Length / 2 - 1] + sorted[sorted.Length / 2]) / 2;
     }
 
     public static UserContextPayload? ToUserContextPayload(IReadOnlyList<ContextActivityObservation>? recentContext, string sessionId)

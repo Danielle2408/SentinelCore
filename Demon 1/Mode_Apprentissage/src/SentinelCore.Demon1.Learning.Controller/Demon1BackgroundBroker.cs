@@ -340,14 +340,16 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
     {
         var settings = LearningSettings.Load(_dataRoot);
         var profileId = IsConfiguredProfile(requestedProfileId, settings.ProfileCount)
-            ? requestedProfileId! : _launchProfile;
+            ? requestedProfileId!
+            : IsConfiguredProfile(settings.ActiveProfileId, settings.ProfileCount)
+                ? settings.ActiveProfileId : _launchProfile;
         UserContextPayload? context = null;
         if (IsConfiguredProfile(profileId, settings.ProfileCount))
         {
             try
             {
                 using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), settings.ContextRetentionDays);
-                var observations = repository.ReadRecentContextActivity(_sid, profileId, 20000);
+                var observations = repository.ReadRecentContextActivity(_sid, profileId, 5000);
                 context = BehaviorProfileValidator.ToUserContextPayload(observations, Process.GetCurrentProcess().SessionId.ToString());
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -470,7 +472,7 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
                 if (!IsConfiguredProfile(profileId, LearningSettings.Load(_dataRoot).ProfileCount)) return;
                 using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), LearningSettings.Load(_dataRoot).ContextRetentionDays);
                 var payload = BehaviorProfileValidator.ToUserContextPayload(
-                    repository.ReadRecentContextActivity(_sid, profileId!, 20000), Process.GetCurrentProcess().SessionId.ToString());
+                    repository.ReadRecentContextActivity(_sid, profileId!, 5000), Process.GetCurrentProcess().SessionId.ToString());
                 if (payload is not null)
                 {
                     await client.SendAsync("USER_CONTEXT", Guid.NewGuid().ToString("D"), payload, DateTimeOffset.UtcNow.AddSeconds(30), _shutdown.Token).ConfigureAwait(true);

@@ -13,6 +13,7 @@ public sealed class SqliteLearningProfileRepository : IAtomicLearningRepository,
     private const int MaximumContextActivityRowsPerProfile = 20_000;
     private readonly string _connectionString;
     private readonly int _contextRetentionDays;
+    private int _contextWritesSincePrune;
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
     private bool _disposed;
 
@@ -239,7 +240,11 @@ public sealed class SqliteLearningProfileRepository : IAtomicLearningRepository,
         command.Parameters.AddWithValue("$at", observation.ObservedAtUtc.ToString("O"));
         command.Parameters.Add("$payload", SqliteType.Blob).Value = protectedObservation;
         command.ExecuteNonQuery();
-        PruneContextActivity(connection, transaction, HashSid(sid), observation.ProfileId, DateTimeOffset.UtcNow);
+        if (++_contextWritesSincePrune >= 120)
+        {
+            PruneContextActivity(connection, transaction, HashSid(sid), observation.ProfileId, DateTimeOffset.UtcNow);
+            _contextWritesSincePrune = 0;
+        }
         transaction.Commit();
     }
 
@@ -249,7 +254,6 @@ public sealed class SqliteLearningProfileRepository : IAtomicLearningRepository,
         ValidateProfileId(profileId);
         take = Math.Clamp(take, 1, 20000);
         using var connection = Open();
-        PruneContextActivity(connection, null, HashSid(sid), profileId, DateTimeOffset.UtcNow);
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT protected_observation FROM context_activity WHERE sid_hash=$sid AND profile_id=$profile ORDER BY id DESC LIMIT $take";
         command.Parameters.AddWithValue("$sid", HashSid(sid));
