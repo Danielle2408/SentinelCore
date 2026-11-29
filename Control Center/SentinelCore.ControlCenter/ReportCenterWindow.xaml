@@ -51,16 +51,17 @@
 
     <Border Grid.Row="1" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource LineBrush}"
             BorderThickness="1" CornerRadius="12" Padding="13" Margin="0,0,0,16">
-      <DockPanel LastChildFill="True">
-        <WrapPanel DockPanel.Dock="Left" VerticalAlignment="Center">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+        <WrapPanel Grid.Column="0" VerticalAlignment="Center">
           <Button x:Name="GenerateButton" Content="Générer un instantané maintenant" Style="{StaticResource PrimaryButton}"
                   Padding="16,10" Margin="0,0,9,0" Click="Generate_Click" />
           <Button x:Name="RefreshButton" Content="Actualiser" Style="{StaticResource SecondaryButton}"
                   Padding="14,10" Click="Refresh_Click" />
         </WrapPanel>
-        <TextBlock x:Name="StatusText" Text="Chargement des rapports…" Foreground="{StaticResource MutedBrush}"
+        <TextBlock Grid.Column="1" x:Name="StatusText" Text="Chargement des rapports…" Foreground="{StaticResource MutedBrush}"
                    FontSize="10" TextWrapping="Wrap" VerticalAlignment="Center" Margin="14,0,0,0" />
-      </DockPanel>
+      </Grid>
     </Border>
 
     <Grid Grid.Row="2">
@@ -100,6 +101,17 @@
           <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel>
               <TextBlock x:Name="PreviewMetadata" Foreground="{StaticResource MutedBrush}" FontSize="10" TextWrapping="Wrap" Margin="0,0,0,12" />
+              <Button x:Name="ExportPackageButton" Content="Exporter le dossier d’incident (.zip)"
+                      Style="{StaticResource SecondaryButton}" Padding="13,9" HorizontalAlignment="Left"
+                      Margin="0,0,0,12" IsEnabled="False" Click="ExportPackage_Click" />
+              <WrapPanel Margin="0,0,0,5">
+                <Button x:Name="ExportPdfButton" Content="Créer le PDF sur ce PC" Style="{StaticResource PrimaryButton}"
+                        Padding="13,9" Margin="0,0,8,7" IsEnabled="False" Click="ExportPdf_Click" />
+                <Button x:Name="OpenPdfFolderButton" Content="Ouvrir le dossier des PDF" Style="{StaticResource SecondaryButton}"
+                        Padding="13,9" Margin="0,0,8,7" Click="OpenPdfFolder_Click" />
+              </WrapPanel>
+              <TextBlock x:Name="PdfFolderText" Foreground="{StaticResource MutedBrush}" FontSize="9"
+                         TextWrapping="Wrap" Margin="0,0,0,12" />
               <Border Background="#0C1321" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="9" Padding="13">
                 <StackPanel>
                   <TextBlock Text="RÉSUMÉ" FontSize="9" Foreground="{StaticResource MutedBrush}" FontWeight="Bold" />

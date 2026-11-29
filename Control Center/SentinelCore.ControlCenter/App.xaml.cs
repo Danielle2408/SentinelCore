@@ -11,6 +11,39 @@ public partial class App : System.Windows.Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        if (e.Args.Any(arg => string.Equals(arg, "--background-protection", StringComparison.Ordinal)
+            || string.Equals(arg, "--start-protection-after-auth", StringComparison.Ordinal)))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                var exitCode = await BackgroundProtectionHost.RunAsync();
+                Shutdown(exitCode);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.WriteLine("SentinelCore background protection failed: " + ex);
+                Shutdown(-1);
+            }
+            return;
+        }
+
+        if (!ControlCenterSingleInstance.TryBecomePrimary())
+        {
+            Shutdown();
+            return;
+        }
+        ControlCenterSingleInstance.ListenForActivation(() =>
+        {
+            if (MainWindow is not { } window) return;
+            if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+            if (!window.IsVisible) window.Show();
+            window.Activate();
+            window.Topmost = true;
+            window.Topmost = false;
+            window.Focus();
+        });
+
         var failedAttempts = new AuthenticationFailureAlertGate(2);
         Task? authenticationAlert = null;
         try
@@ -59,5 +92,11 @@ public partial class App : System.Windows.Application
         {
             System.Diagnostics.Trace.WriteLine("Alerte Telegram d’authentification indisponible : " + ex.GetType().Name);
         }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        ControlCenterSingleInstance.Stop();
+        base.OnExit(e);
     }
 }
