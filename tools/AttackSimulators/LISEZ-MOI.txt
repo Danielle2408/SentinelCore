@@ -1,0 +1,25 @@
+SIMULATEURS DE TEST SENTINELCORE
+
+Ces quatre executables sont des clients de test du canal local de simulation D2.
+Ils ne sont pas des virus et ne font rien au systeme en dehors d'envoyer des
+evenements synthétiques explicitement marques comme tels a D2.
+
+01 - FAIBLE : 1 chaîne de test.
+02 - MODERE : 3 chaînes espacées.
+03 - ELEVE : 6 chaînes rapprochées.
+04 - TRES ELEVE : 12 chaînes rapprochées.
+
+Les quatre utilisent le scénario local deja autorise par D2 : téléchargement
+fictif, lancement fictif de PowerShell, puis connexion vers simulation.invalid.
+Aucun téléchargement, processus, fichier, script, changement de registre ou
+connexion réseau n'est réellement créé.
+
+La différence entre les niveaux est le volume et la cadence des signaux. Elle
+ne garantit pas que D2/D3 attribuera quatre niveaux de gravité différents : le
+moteur SentinelCore conserve son propre jugement. Les rapports sont synthétiques
+et ne doivent pas être pris pour une preuve d'attaque réelle.
+
+Utilisation : démarre la protection SentinelCore, puis double-clique un seul
+simulateur. Ouvre Activités D2/D3 pour observer les constats et rapports. Si D2
+est arrêté ou si le canal est indisponible, le programme affiche l'erreur et
+n'insiste pas.

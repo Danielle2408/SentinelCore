@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>SentinelCore-Simulation-$(SimulationTier)</AssemblyName>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SimulationTier)' == 'FAIBLE'">
+    <DefineConstants>$(DefineConstants);SIM_FAIBLE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SimulationTier)' == 'MODERE'">
+    <DefineConstants>$(DefineConstants);SIM_MODERE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SimulationTier)' == 'ELEVE'">
+    <DefineConstants>$(DefineConstants);SIM_ELEVE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SimulationTier)' == 'CRITIQUE'">
+    <DefineConstants>$(DefineConstants);SIM_CRITIQUE</DefineConstants>
+  </PropertyGroup>
+</Project>
