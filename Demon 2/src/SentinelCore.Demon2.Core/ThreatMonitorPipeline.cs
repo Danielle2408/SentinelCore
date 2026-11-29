@@ -93,7 +93,9 @@ public sealed class ThreatMonitorPipeline(
                     }
                     if (await store.SaveFindingAsync(finding, token))
                     {
-                        var message = InterDaemonEnvelopeFactory.ForFinding(finding, Clock.GetUtcNow());
+                        var synthetic = evidenceEvents.Count > 0
+                            && evidenceEvents.All(x => x.Fields?.GetValueOrDefault("synthetic") == "true");
+                        var message = InterDaemonEnvelopeFactory.ForFinding(finding, Clock.GetUtcNow(), synthetic);
                         if (!InterDaemonEnvelopeValidator.EvidenceRefsResolve(message, evidenceIds, out var evidenceError))
                         {
                             Console.Error.WriteLine($"Finding {finding.FindingId} not queued: {evidenceError}");

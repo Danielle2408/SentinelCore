@@ -157,7 +157,7 @@ Résultat attendu : Finding élevé multi-étape.
 
 CAS 31 — Programme inconnu lit puis archive données test
 Catégorie : Suspect | Étiquette attendue : suspicious
-Simulation : Processus inconnu → fichiers factices → archive sandbox → connexion synthétique vers example.test; aucun trafic réel.
+Simulation : Processus inconnu → fichiers factices → archive sandbox → connexion synthétique vers example.test; aucun trafic réel. 
 Résultat attendu : Finding élevé après la séquence complète; le rapport cite les trois événements synthétiques.
 
 CAS 32 — Exfiltration simulée

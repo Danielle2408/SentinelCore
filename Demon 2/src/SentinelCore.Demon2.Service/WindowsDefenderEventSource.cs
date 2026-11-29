@@ -1,4 +1,5 @@
 using System.Diagnostics.Eventing.Reader;
+using Microsoft.Win32;
 using System.Runtime.Versioning;
 using System.Threading.Channels;
 using SentinelCore.Demon2.Core;
@@ -10,7 +11,7 @@ public sealed class WindowsDefenderEventSource(string? bookmarkXml = null)
     : IEventSource<SysmonRecord>, IEventSourceHealthProvider, IEventCursorSource, IAsyncDisposable
 {
     public const string ChannelName = "Microsoft-Windows-Windows Defender/Operational";
-    private const string EventFilter = "*[System[(EventID=1116 or EventID=1117 or EventID=5001 or EventID=5010)]]";
+    private const string EventFilter = "*[System[(EventID=1116 or EventID=1117 or EventID=1125 or EventID=1126 or EventID=5001 or EventID=5010)]]";
     private readonly Channel<SysmonRecord> _records = Channel.CreateBounded<SysmonRecord>(new BoundedChannelOptions(1024)
     {
         FullMode = BoundedChannelFullMode.Wait,
@@ -59,8 +60,32 @@ public sealed class WindowsDefenderEventSource(string? bookmarkXml = null)
     public EventSourceHealth GetHealth()
     {
         var state = TelemetryHealthMonitor.ClassifySourceState(_watcher?.Enabled == true, _error);
-        return new(state, Interlocked.Read(ref _dropped), _error, _lastEventUtc,
+        var detail = _error ?? ReadNetworkProtectionStatus();
+        return new(state, Interlocked.Read(ref _dropped), detail, _lastEventUtc,
             Volatile.Read(ref _queueDepth), _startedAtUtc);
+    }
+
+    private static string ReadNetworkProtectionStatus()
+    {
+        try
+        {
+            const string policyPath = @"SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\Network Protection";
+            const string defaultPath = @"SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\Network Protection";
+            using var policy = Registry.LocalMachine.OpenSubKey(policyPath, writable: false);
+            using var fallback = policy is null ? Registry.LocalMachine.OpenSubKey(defaultPath, writable: false) : null;
+            var configured = policy?.GetValue("EnableNetworkProtection") ?? fallback?.GetValue("EnableNetworkProtection");
+            return configured switch
+            {
+                0 => "Network Protection désactivée : D2 ne recevra pas ses événements web.",
+                1 => "Network Protection configurée en mode blocage.",
+                2 => "Network Protection configurée en mode audit (les connexions ne sont pas bloquées).",
+                _ => "État Network Protection non confirmé par le paramètre Windows local."
+            };
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            return "État Network Protection illisible (" + ex.GetType().Name + ").";
+        }
     }
 
     private async Task WatchLoopAsync(CancellationToken ct)

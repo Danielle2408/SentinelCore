@@ -27,11 +27,15 @@ public sealed class PowerShellScriptBlockEventSource(string? bookmarkXml = null)
     private DateTimeOffset? _lastEventUtc;
     private DateTimeOffset? _startedAtUtc;
     private string? _error;
+    private string? _configurationStatus;
     private int _disposeStarted;
     private bool _started;
     private volatile bool _disposed;
 
     public string Name => "PowerShell";
+
+    public void SetConfigurationStatus(string status)
+        => _configurationStatus = string.IsNullOrWhiteSpace(status) ? null : status;
 
     public async IAsyncEnumerable<SysmonRecord> ReadAllAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
@@ -58,8 +62,10 @@ public sealed class PowerShellScriptBlockEventSource(string? bookmarkXml = null)
 
     public EventSourceHealth GetHealth()
     {
-        var state = TelemetryHealthMonitor.ClassifySourceState(_watcher?.Enabled == true, _error);
-        return new(state, Interlocked.Read(ref _dropped), _error, _lastEventUtc,
+        var configurationUnavailable = _configurationStatus?.StartsWith("POWERSHELL_4104_UNAVAILABLE", StringComparison.Ordinal) == true;
+        var activeError = _error ?? (configurationUnavailable ? _configurationStatus : null);
+        var state = TelemetryHealthMonitor.ClassifySourceState(_watcher?.Enabled == true, activeError);
+        return new(state, Interlocked.Read(ref _dropped), activeError, _lastEventUtc,
             Volatile.Read(ref _queueDepth), _startedAtUtc);
     }
 

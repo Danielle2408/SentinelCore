@@ -9,12 +9,12 @@ public static class InterDaemonEnvelopeFactory
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
-    public static InterDaemonEnvelope ForFinding(ThreatFinding finding, DateTimeOffset nowUtc) => Make(
+    public static InterDaemonEnvelope ForFinding(ThreatFinding finding, DateTimeOffset nowUtc, bool synthetic = false) => Make(
         finding.CorrelationId, "THREAT_FINDING", nowUtc, finding.ExpiresAtUtc,
         new { findingId = finding.FindingId, ruleId = finding.RuleId, ruleVersion = finding.RuleVersion,
             severity = finding.Severity.ToString(), confidence = finding.Confidence, firstSeenUtc = finding.FirstSeenUtc,
             lastSeenUtc = finding.LastSeenUtc, summary = finding.Summary, facts = finding.Facts,
-            evidenceRefs = finding.EvidenceRefs, missingTelemetry = finding.MissingTelemetry });
+            evidenceRefs = finding.EvidenceRefs, missingTelemetry = finding.MissingTelemetry, synthetic });
 
     public static InterDaemonEnvelope ForGap(TelemetryGap gap, DateTimeOffset expiresAtUtc) => Make(
         gap.GapId, "TELEMETRY_GAP", gap.ObservedAtUtc, expiresAtUtc,
