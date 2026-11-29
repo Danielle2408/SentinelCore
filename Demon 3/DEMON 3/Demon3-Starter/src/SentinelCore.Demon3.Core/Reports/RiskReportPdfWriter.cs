@@ -8,7 +8,7 @@ namespace SentinelCore.Demon3.Core.Reports;
 /// Creates a small self-contained PDF without introducing another runtime dependency.
 /// The only image format accepted is a bounded JPEG supplied by the report store.
 /// </summary>
-internal static class RiskReportPdfWriter
+public static class RiskReportPdfWriter
 {
     private const int MaximumLines = 10_000;
     private const int LinesPerPage = 48;
@@ -28,6 +28,26 @@ internal static class RiskReportPdfWriter
         return WritePdf(pages);
     }
 
+    /// <summary>Creates a French, text-only PDF for activity or removable-media reports.</summary>
+    public static byte[] CreateSimple(string title, string metadata, string summary, IEnumerable<string> details)
+    {
+        var lines = new List<string>
+        {
+            "SENTINELCORE - RAPPORT",
+            Limit(title, 300),
+            Limit(metadata, 1200),
+            "",
+            "RESUME",
+            Limit(summary),
+            "",
+            "DETAILS"
+        };
+        lines.AddRange(details.Take(300).Select(item => "- " + Limit(item)));
+        var pages = lines.SelectMany(WrapLine).Take(MaximumLines).Chunk(LinesPerPage)
+            .Select(chunk => new PdfPage(BuildTextPage(chunk), null)).ToList();
+        return WritePdf(pages.Count == 0 ? [new PdfPage(BuildTextPage(["Aucun detail disponible."]), null)] : pages);
+    }
+
     private static List<string> BuildLines(RiskReport report, bool hasImage)
     {
         var lines = new List<string>
@@ -35,51 +55,43 @@ internal static class RiskReportPdfWriter
             "SENTINELCORE - RAPPORT DE RISQUE",
             $"Date UTC : {report.CreatedAtUtc:O}",
             $"Reference : {report.Decision.CorrelationId}",
-            $"Niveau de risque : {report.Decision.Risk}",
-            $"Decision : {report.Decision.Decision}",
-            $"Mesure proposee : {report.Decision.ProposedAction}",
+            $"Niveau de risque : {FrenchRisk(report.Decision.Risk.ToString())}",
+            $"Decision : {FrenchDecision(report.Decision.Decision.ToString())}",
+            $"Mesure proposee : {FrenchAction(report.Decision.ProposedAction.ToString())}",
             $"Mode simulation : {(report.Decision.SimulationOnly ? "oui" : "non")}",
             $"Approbation du proprietaire requise : {(report.Decision.RequiresHumanApproval ? "oui" : "non")}",
             "",
             "EXPLICATION",
-            Limit(report.Decision.Explanation),
+            FrenchDecisionExplanation(report.Decision),
             "",
             "MOTIFS",
-            Limit(string.Join(", ", report.Decision.ReasonCodes)),
+            Limit(string.Join(", ", report.Decision.ReasonCodes.Select(FrenchCode))),
             "",
             "REFERENCES DE PREUVE",
             Limit(string.Join(", ", report.Decision.EvidenceRefs)),
             "",
             $"Photo de verification : {(hasImage ? "incluse sur la derniere page" : "aucune copie decryptable incluse")}",
-            $"Comparaison anterieure : {report.Comparison.Result} ({report.Comparison.Basis})",
-            Limit(report.Comparison.Explanation)
+            $"Comparaison anterieure : {FrenchCode(report.Comparison.Result.ToString())} ({FrenchCode(report.Comparison.Basis.ToString())})",
+            "La comparaison reprend les signaux precedemment enregistres pour cette correlation."
         };
 
         if (report.ActionResult is { } action)
         {
             lines.Add(""); lines.Add("RESULTAT DE LA MESURE");
-            lines.Add($"{action.ActionId} - {action.Status} - simulation : {(action.SimulationOnly ? "oui" : "non")}");
-            lines.Add(Limit(action.Explanation));
+            lines.Add($"{FrenchCode(action.ActionId)} - {FrenchCode(action.Status.ToString())} - simulation : {(action.SimulationOnly ? "oui" : "non")}");
+            lines.Add("Resultat de l'action : " + FrenchCode(action.Status.ToString()));
         }
 
         if (report.AiAdvice is { } advice)
         {
             lines.Add(""); lines.Add("CONSEIL IA LOCALE");
-            lines.Add($"Statut : {advice.Status}; modele : {Limit(advice.Model, 120)}; code : {Limit(advice.ErrorCode ?? "aucun", 120)}");
+            lines.Add($"Statut : {FrenchCode(advice.Status.ToString())}; modele local : {Limit(advice.Model, 120)}");
             if (advice.DurationMilliseconds is { } duration && double.IsFinite(duration))
                 lines.Add($"Duree : {duration.ToString("F0", CultureInfo.InvariantCulture)} ms");
             if (advice.Advice is { } suggestion)
             {
-                lines.Add($"Evaluation : {suggestion.RiskBand}; confiance : {suggestion.Confidence:P0}; mesure : {suggestion.SuggestedMeasure}");
-                lines.Add("Analyse : " + Limit(suggestion.Assessment));
-                lines.Add("Resume : " + Limit(suggestion.Summary));
-                lines.Add("Justification : " + Limit(suggestion.Rationale));
-                AddList(lines, "Constats IA", suggestion.KeyFindings);
-                AddList(lines, "Explications benignes possibles", suggestion.BenignExplanations);
-                AddList(lines, "Hypotheses de menace", suggestion.ThreatHypotheses);
-                AddList(lines, "Incertitudes", suggestion.Uncertainties);
-                if (!string.IsNullOrWhiteSpace(suggestion.CapabilityGap))
-                    lines.Add("Capacite manquante : " + Limit(suggestion.CapabilityGap));
+                lines.Add($"Evaluation : {FrenchCode(suggestion.RiskBand.ToString())}; confiance : {suggestion.Confidence:P0}; mesure suggeree : {FrenchCode(suggestion.SuggestedMeasure.ToString())}");
+                lines.Add("L'avis detaille du modele est conserve dans l'archive technique; la decision appliquee ci-dessus reste celle de D3.");
                 if (!string.IsNullOrWhiteSpace(suggestion.PlaybookDraft))
                     lines.Add("Un brouillon de procedure inerte est conserve dans le rapport JSON et n'est pas reproduit dans ce PDF.");
             }
@@ -87,9 +99,48 @@ internal static class RiskReportPdfWriter
 
         lines.Add(""); lines.Add("SIGNAUX REÇUS");
         foreach (var signal in report.Signals.Take(100))
-            lines.Add(Limit($"{signal.SourceDaemon}/{signal.MessageType} - niveau {signal.Severity} - motif {signal.ReasonCode ?? "non precise"} - preuves {string.Join(",", signal.EvidenceRefs.Take(16))}"));
+            lines.Add(Limit($"{FrenchDaemon(signal.SourceDaemon)} / {FrenchCode(signal.MessageType)} - niveau {FrenchRisk(signal.Severity)} - motif {FrenchCode(signal.ReasonCode ?? "non precise")}"));
         return lines.SelectMany(WrapLine).Take(MaximumLines + 1).ToList();
     }
+
+    private static string FrenchDecisionExplanation(SentinelCore.Demon3.Core.Decision.RiskDecision decision)
+    {
+        if (decision.SimulationOnly) return "Simulation : aucune mesure de securite reelle n'a ete executee.";
+        return decision.Risk switch
+        {
+            RiskLevel.CRITICAL => "Risque critique : D3 applique la mesure prevue par la politique de securite et conserve les elements de preuve.",
+            RiskLevel.HIGH => "Risque eleve : D3 applique ou recommande une mesure renforcee selon les autorisations configurees.",
+            RiskLevel.ELEVATED => "Risque important : les signaux sont regroupes et la mesure depend des regles et autorisations configurees.",
+            RiskLevel.LOW => "Risque faible : les signaux observes ne depassent pas le seuil de vigilance configure.",
+            _ => "Risque indetermine : les informations disponibles ne permettent pas une conclusion fiable; D3 conserve une posture prudente."
+        };
+    }
+
+    private static string FrenchRisk(string value) => value.ToUpperInvariant() switch
+    {
+        "LOW" => "Faible", "ELEVATED" => "Important", "HIGH" => "Eleve", "CRITICAL" => "Critique", _ => "Indetermine"
+    };
+    private static string FrenchDecision(string value) => value.ToUpperInvariant() switch
+    {
+        "ALLOW" => "Autoriser", "BLOCK" => "Bloquer", "QUARANTINE" => "Mettre en quarantaine", "ALERT" => "Signaler",
+        "SAFE_DEGRADED" => "Protection prudente (capacite reduite)", "REQUIRE_APPROVAL" => "Demander une validation", _ => FrenchCode(value)
+    };
+    private static string FrenchAction(string value) => value.ToUpperInvariant() switch
+    {
+        "NONE" => "Aucune action", "ALERT" => "Signaler", "BLOCK_PROCESS" => "Bloquer le processus", "QUARANTINE_FILE" => "Mettre le fichier en quarantaine",
+        "RUN_DEFENDER_SCAN" => "Lancer une analyse Microsoft Defender", "ISOLATE_NETWORK" => "Isoler du reseau", _ => FrenchCode(value)
+    };
+    private static string FrenchDaemon(string value) => value switch
+    {
+        "HumanBehaviorMonitor" => "Demon 1", "ThreatMonitor" => "Demon 2", "RiskResponseGuard" => "Demon 3", _ => FrenchCode(value)
+    };
+    private static string FrenchCode(string value) => value.Replace('_', ' ').ToLowerInvariant() switch
+    {
+        "unavailable" => "indisponible", "invalid response" => "reponse invalide", "completed" => "termine",
+        "failed" => "echec", "success" => "reussi", "unknown" => "indetermine", "owner visually confirmed live" => "proprietaire confirme visuellement",
+        "none" => "aucun", "high" => "eleve", "critical" => "critique", "elevated" => "important", "low" => "faible",
+        _ => value.Replace('_', ' ')
+    };
 
     private static void AddList(List<string> lines, string title, IReadOnlyList<string> items)
     {

@@ -169,6 +169,22 @@ public sealed class TelegramAlertTests
         Assert.Equal(expected, notifier.QueueIfImportant(report));
     }
 
+    [Fact]
+    public void SyntheticHighRiskReportNeverQueuesTelegramDelivery()
+    {
+        var report = new RiskReport(Guid.NewGuid(), DateTimeOffset.UtcNow,
+            CreateDecision("telegram-synthetic", RiskLevel.CRITICAL),
+            [new DecisionEvidence("ThreatMonitor", "THREAT_FINDING", "critical", 1, "SIMULATION",
+                ["fixture-evidence"], DateTimeOffset.UtcNow, IsSynthetic: true)],
+            new DecisionComparison("FIRST", null, null, "simulation"));
+        using var http = new HttpClient();
+        var notifier = new TelegramReportNotifier(new RiskReportStore(Path.GetTempPath()),
+            new TelegramAlertSettingsStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))),
+            new TelegramBotApiClient(http), outbox: new TelegramAlertOutboxStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+
+        Assert.False(notifier.QueueIfImportant(report));
+    }
+
     private static RiskDecision CreateDecision(string correlation, RiskLevel risk)
         => new(correlation, risk, DecisionKind.MONITOR, ProposedAction.NONE, "Résumé de test",
             [], [], false, true, DateTimeOffset.UtcNow);

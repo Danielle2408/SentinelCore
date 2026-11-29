@@ -122,7 +122,7 @@ public sealed class OllamaAmbiguousCaseAdvisor(HttpClient httpClient, OllamaAdvi
                 ResponseSchema,
                 Stream: false,
                 Think: false,
-                KeepAlive: "5m",
+                KeepAlive: "1m",
                 Options: new OllamaGenerationOptions(Temperature: 0, NumCtx: options.ContextWindow, NumPredict: 1800));
 
             using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(options.BaseAddress, "api/chat"))

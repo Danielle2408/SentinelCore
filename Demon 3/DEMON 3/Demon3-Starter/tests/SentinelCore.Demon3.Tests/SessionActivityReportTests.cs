@@ -1,4 +1,8 @@
 using SentinelCore.Demon3.Core.Reports;
+using SentinelCore.Demon3.Core.AI;
+using SentinelCore.Demon3.Core.Actions;
+using SentinelCore.Demon3.Core.Decision;
+using SentinelCore.Demon3.Core.Runtime;
 using Xunit;
 
 namespace SentinelCore.Demon3.Tests;
@@ -162,5 +166,59 @@ public sealed class SessionActivityReportTests
             Assert.Equal("ACTIVE", second.SessionState);
         }
         finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Demon3HostWritesStartupAndFinalSessionReportsWhenStoppedNormally()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var folder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-host-session-lifecycle-" + Guid.NewGuid().ToString("N"));
+        var pipeName = SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer.PipeName + ".session-lifecycle-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task? hostTask = null;
+        try
+        {
+            await using var bus = new SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer(pipeName: pipeName);
+            var sessionReports = new SessionActivityReportService(folder);
+            var host = new Demon3Host(bus, new RiskDecisionEngine(), new RiskReportStore(folder),
+                new InertAdvisor(), new ActionCatalog(), sessionActivityReports: sessionReports);
+            hostTask = host.RunAsync(stop.Token);
+
+            IReadOnlyList<SessionActivityReport> reports = [];
+            var startupDeadline = DateTimeOffset.UtcNow.AddSeconds(4);
+            while (DateTimeOffset.UtcNow < startupDeadline)
+            {
+                reports = await sessionReports.ReadRecentAsync(10, stop.Token);
+                if (reports.Any(report => report.Trigger == "STARTUP")) break;
+                await Task.Delay(40, stop.Token);
+            }
+            var startup = Assert.Single(reports, report => report.Trigger == "STARTUP");
+
+            stop.Cancel();
+            await hostTask;
+            hostTask = null;
+
+            reports = await sessionReports.ReadRecentAsync(10);
+            Assert.Contains(reports, report => report.SessionId == startup.SessionId
+                && report.Trigger == "SESSION_END" && report.IsFinal && report.SessionState == "FINAL");
+        }
+        finally
+        {
+            stop.Cancel();
+            if (hostTask is not null)
+            {
+                try { await hostTask; }
+                catch (OperationCanceledException) { }
+            }
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private sealed class InertAdvisor : IAmbiguousCaseAdvisor
+    {
+        public Task<AdvisorOutcome> AnalyzeAsync(AmbiguousSecurityCase securityCase,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new AdvisorOutcome(AdvisorStatus.Unavailable, null, "test", "NOT_CALLED",
+                DateTimeOffset.UtcNow, null));
     }
 }

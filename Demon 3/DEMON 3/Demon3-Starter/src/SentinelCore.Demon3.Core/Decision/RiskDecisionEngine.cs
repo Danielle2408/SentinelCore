@@ -116,9 +116,16 @@ public sealed class RiskDecisionEngine
         {
             var applicationContext = ReadNestedObject(payload, "applicationContext")
                 ?? (ReadNestedObject(payload, "signals") is { } signals ? ReadNestedObject(signals, "applicationContext") : null);
-            var familiar = applicationContext is { } context && IsFreshFamiliarApplicationContext(context);
+            var behaviorAssessment = ReadString(payload, "operatorAssessment");
+            var inputOrigin = ReadNestedObject(payload, "signals") is { } inputSignals
+                ? ReadString(inputSignals, "inputOrigin")?.ToUpperInvariant() : null;
+            var behaviorContextCanLowerRisk = envelope.MessageType != "BEHAVIOR_DEVIATION"
+                || behaviorAssessment == "OWNER_CONSISTENT" && inputOrigin == "HUMAN";
+            var familiar = behaviorContextCanLowerRisk && applicationContext is { } context && IsFreshFamiliarApplicationContext(context);
             var contextReason = applicationContext is { } app ? SafeCode(ReadString(app, "reasonCode")) : null;
-            if (familiar) reason = "APPLICATION_AND_HOUR_SEEN_IN_PROFILE";
+            var resourceAnomaly = applicationContext is { } resourceContext && HasApplicationResourceAnomaly(resourceContext);
+            if (resourceAnomaly) reason = "APPLICATION_RESOURCE_USAGE_ABOVE_HABIT";
+            else if (familiar) reason = "APPLICATION_AND_HOUR_SEEN_IN_PROFILE";
             else if (reason is null && contextReason is not null)
                 reason = contextReason == "APPLICATION_AND_HOUR_SEEN_IN_PROFILE" ? "D1_APPLICATION_CONTEXT_STALE_OR_UNVERIFIED" : contextReason;
         }
@@ -128,10 +135,12 @@ public sealed class RiskDecisionEngine
             var familiar = applicationContext is { } context && IsFreshFamiliarApplicationContext(context);
             var contextReason = SafeCode(applicationContext is { } app ? ReadString(app, "reasonCode") : null)
                 ?? SafeCode(ReadString(payload, "reasonCode"));
-            reason = familiar ? "APPLICATION_AND_HOUR_SEEN_IN_PROFILE"
+            var resourceAnomaly = applicationContext is { } resourceContext && HasApplicationResourceAnomaly(resourceContext);
+            reason = resourceAnomaly ? "APPLICATION_RESOURCE_USAGE_ABOVE_HABIT"
+                : familiar ? "APPLICATION_AND_HOUR_SEEN_IN_PROFILE"
                 : contextReason == "APPLICATION_AND_HOUR_SEEN_IN_PROFILE" ? "D1_APPLICATION_CONTEXT_STALE_OR_UNVERIFIED"
                 : contextReason ?? "D1_CONTEXT_RECEIVED";
-            severity = familiar ? "LOW" : "UNKNOWN";
+            severity = resourceAnomaly ? "UNKNOWN" : familiar ? "LOW" : "UNKNOWN";
         }
         string? contextSummary = null;
         if (envelope.MessageType == "CONTEXT_RESPONSE" && envelope.SourceDaemon == DaemonNames.ThreatMonitor)
@@ -245,6 +254,10 @@ public sealed class RiskDecisionEngine
                 AddBand("cpuLoad", ReadDouble(context, "cpuPercent"), 35, 75);
                 AddBand("systemMemoryLoad", ReadDouble(context, "systemMemoryUsedPercent"), 60, 85);
                 AddBand("appMemory", ReadDouble(context, "memoryMiB"), 512, 2048);
+                AddFlag("cpuAboveApplicationHabit", ReadBool(context, "cpuAboveApplicationHabit"));
+                AddFlag("memoryAboveApplicationHabit", ReadBool(context, "memoryAboveApplicationHabit"));
+                var resourceSamples = ReadInt(context, "resourceSampleCount");
+                Add("resourceBaselineMaturity", resourceSamples is null ? null : resourceSamples < 10 ? "low" : resourceSamples < 20 ? "building" : "ready");
                 var samples = ReadInt(context, "sampleCount");
                 Add("profileContextMaturity", samples is null ? null : samples < 10 ? "low" : samples < 50 ? "medium" : "high");
             }
@@ -352,6 +365,10 @@ public sealed class RiskDecisionEngine
             && ageSeconds is >= 0 and <= 120
             && age >= TimeSpan.Zero && age <= TimeSpan.FromMinutes(2);
     }
+
+    private static bool HasApplicationResourceAnomaly(JsonElement context)
+        => ReadBool(context, "cpuAboveApplicationHabit") == true
+            || ReadBool(context, "memoryAboveApplicationHabit") == true;
 
     private static string? SafeCode(string? value)
         => IsSafeToken(value) ? value : null;

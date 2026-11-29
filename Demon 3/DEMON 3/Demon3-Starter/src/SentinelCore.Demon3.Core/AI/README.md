@@ -61,6 +61,8 @@ Déjà présent :
 - client `OllamaAmbiguousCaseAdvisor` limité à la boucle locale, avec timeout, taille de réponse bornée, température zéro et sortie JSON Schema;
 - validation des catégories, types de messages, demandes de contexte, champs inattendus et références de preuve;
 - option CLI `--ollama-advisory-demo` qui envoie des signaux synthétiques et n’effectue aucune action système; analyse locale structurée depuis l’orchestrateur, verdict IA sauvegardé, contexte D1/D2 demandé selon le besoin, cycle borné à trois analyses et actions typées uniquement.
+- inférences sérialisées (une à la fois) et file limitée à huit affaires; en surcharge, D3 inscrit `AI_QUEUE_CAPACITY_REACHED` et applique le repli déterministe au lieu d’accumuler une attente sans limite.
+- le modèle ne peut pas abaisser un constat D2 HIGH/CRITICAL sans le facteur de réduction déjà autorisé par une réponse D1 vérifiée; une télémétrie dégradée/inconnue ne devient pas LOW/GUARDED sur le seul avis du modèle.
 
 État et travaux restants :
 

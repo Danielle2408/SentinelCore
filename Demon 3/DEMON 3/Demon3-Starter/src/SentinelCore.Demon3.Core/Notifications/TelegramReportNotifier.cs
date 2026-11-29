@@ -23,6 +23,8 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
     public bool QueueIfImportant(RiskReport report)
     {
         ArgumentNullException.ThrowIfNull(report);
+        // Local simulations exercise D2→D3 and must never leave the machine as Telegram alerts.
+        if (report.Signals.Any(signal => signal.IsSynthetic)) return false;
         PruneOldCases();
         if (!IsImportant(report) || !_queuedCases.TryAdd(report.Decision.CorrelationId, DateTimeOffset.UtcNow)) return false;
         if (_queue.Writer.TryWrite(report)) return true;
@@ -150,17 +152,32 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
 
     private static string BuildCaption(RiskReport report)
     {
-        var ai = report.AiAdvice?.Advice?.Summary;
-        var fallback = report.AiAdvice?.Status is AdvisorStatus.Unavailable or AdvisorStatus.InvalidResponse
-            ? "Analyse Ollama indisponible ou non exploitable."
-            : report.Decision.Explanation;
-        var summary = string.IsNullOrWhiteSpace(ai) ? fallback : ai;
-        summary = new string(summary.Where(c => !char.IsControl(c) || c is '\r' or '\n').ToArray());
-        if (summary.Length > 500) summary = summary[..500] + "…";
-        return $"SENTINELCORE — ALERTE {report.Decision.Risk}\n"
-            + $"Décision : {report.Decision.Decision}\n"
-            + $"Corrélation : {report.Decision.CorrelationId}\n"
-            + summary;
+        var risk = report.Decision.Risk switch
+        {
+            RiskLevel.CRITICAL => "CRITIQUE", RiskLevel.HIGH => "ÉLEVÉ", RiskLevel.ELEVATED => "IMPORTANT",
+            RiskLevel.LOW => "FAIBLE", _ => "INDÉTERMINÉ"
+        };
+        var decision = report.Decision.Decision.ToString().ToUpperInvariant() switch
+        {
+            "SAFE_DEGRADED" => "Protection prudente (capacités réduites)",
+            "ALLOW" => "Activité autorisée selon les règles configurées",
+            "BLOCK" => "Activité bloquée selon les règles configurées",
+            "REQUIRE_APPROVAL" => "Validation requise",
+            _ => "Mesure définie par les règles et autorisations de SentinelCore"
+        };
+        var sources = report.Signals.Select(signal => signal.SourceDaemon switch
+            {
+                "HumanBehaviorMonitor" => "Démon 1 (comportement)",
+                "ThreatMonitor" => "Démon 2 (menaces techniques)",
+                _ => "Démon de sécurité"
+            }).Distinct().ToArray();
+        var summary = sources.Length == 0
+            ? "D3 a créé une alerte à partir des informations disponibles."
+            : $"Alerte établie à partir des signaux de : {string.Join(", ", sources)}.";
+        if (report.AiAdvice?.Status is AdvisorStatus.Unavailable or AdvisorStatus.InvalidResponse)
+            summary += " Le conseiller IA local n’a pas fourni d’avis exploitable.";
+        return $"SENTINELCORE — ALERTE DE SÉCURITÉ\nNiveau : {risk}\nDécision : {decision}\n"
+            + $"Heure : {report.CreatedAtUtc.ToLocalTime():dd/MM/yyyy HH:mm:ss}\nRéférence : {report.Decision.CorrelationId}\n{summary}";
     }
 
     private void PruneOldCases()

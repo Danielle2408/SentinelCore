@@ -15,6 +15,7 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     RiskReportStore reports, IAmbiguousCaseAdvisor advisor, ActionCatalog actions, Demon3HostOptions? options = null,
     SessionActivityReportService? sessionActivityReports = null)
 {
+    private const int MaximumQueuedAiCases = 8;
     private readonly Demon3HostOptions _options = (options ?? Demon3HostOptions.Default).Validate();
     private readonly ConcurrentDictionary<string, CaseBuffer> _cases = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _heartbeats = new(StringComparer.Ordinal);
@@ -37,7 +38,10 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     private readonly ConcurrentDictionary<string, PendingOwnerApproval> _ownerApprovals = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Task, byte> _requestJobs = new();
     private readonly ConcurrentDictionary<Task, byte> _actionJobs = new();
-    private readonly SemaphoreSlim _aiSlots = new(2, 2);
+    // Ollama is a local, resource-constrained dependency on this endpoint. One
+    // inference at a time avoids multiplying KV-cache/context memory for cases.
+    private readonly SemaphoreSlim _aiSlots = new(1, 1);
+    private int _queuedAiCases;
 
     public event Action<RiskReport>? ReportCreated;
     public event Action<string>? OperationalNotice;
@@ -132,7 +136,9 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             var syntheticCase = related.Any(x => x.IsSynthetic);
             var degraded = IsDegraded(envelope.TimestampUtc);
             var decision = engine.Evaluate(envelope.CorrelationId, related, degraded);
-            var savedReport = await reports.SaveAsync(decision, related, cancellationToken: cancellationToken).ConfigureAwait(false);
+            RiskReport? savedReport = null;
+            if (RiskReportStore.ShouldPersistDecision(decision, related))
+                savedReport = await reports.SaveAsync(decision, related, cancellationToken: cancellationToken).ConfigureAwait(false);
             if (!syntheticCase && sessionActivityReports is not null)
             {
                 try
@@ -148,7 +154,7 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             // The deterministic decision is durable before the D2 sender is told this delivery is complete.
             // Side effects and model calls start only after this idempotency checkpoint.
             await bus.MarkProcessedAsync(envelope.MessageId, cancellationToken).ConfigureAwait(false);
-            ReportCreated?.Invoke(savedReport);
+            if (savedReport is not null) ReportCreated?.Invoke(savedReport);
             // Deterministic evidence gathering does not depend on the model being available.
             // For real high-risk cases, ask D2 for its matching rule details and D1 for fresh
             // learned-session context plus visual identity. Synthetic fixtures never trigger sensors.
@@ -174,7 +180,8 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             var actionKey = envelope.CorrelationId + "|" + decision.ProposedAction;
             var hardCritical = related.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor
                 && x.MessageType == "THREAT_FINDING" && x.Severity == "CRITICAL");
-            if ((!needsAi || hardCritical) && decision.ProposedAction != ProposedAction.NONE && _actionRequests.TryAdd(actionKey, 0))
+            if ((!needsAi || hardCritical) && decision.ProposedAction != ProposedAction.NONE
+                && savedReport is not null && _actionRequests.TryAdd(actionKey, 0))
                 TrackJob(_actionJobs, ExecuteActionInBackgroundAsync(envelope.CorrelationId, decision, related, savedReport, cancellationToken));
             if (envelope.MessageType == "VISUAL_IDENTITY_RESPONSE"
                 && envelope.Payload.TryGetProperty("evidenceRef", out var evidenceRefElement)
@@ -398,6 +405,15 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             if (contextChanged) _pendingAiRefresh.TryAdd(correlationId, 0);
             return;
         }
+        if (Interlocked.Increment(ref _queuedAiCases) > MaximumQueuedAiCases)
+        {
+            Interlocked.Decrement(ref _queuedAiCases);
+            _aiInFlight.TryRemove(correlationId, out _);
+            _pendingAiRefresh.TryRemove(correlationId, out _);
+            OperationalNotice?.Invoke("File Ollama pleine; le cas garde la décision déterministe et son action autorisée.");
+            TrackJob(_requestJobs, RecordAiQueueSaturationAsync(correlationId, decision, related, token));
+            return;
+        }
         turn++;
         _aiTurns[correlationId] = turn;
         var previous = _aiAssessments.GetValueOrDefault(correlationId);
@@ -407,9 +423,11 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     private async Task AskAiInBackgroundAsync(string correlationId, RiskDecision decision,
         IReadOnlyList<DecisionEvidence> related, int turn, string? previousAssessment, CancellationToken token)
     {
-        await _aiSlots.WaitAsync(token).ConfigureAwait(false);
+        var acquiredAiSlot = false;
         try
         {
+            await _aiSlots.WaitAsync(token).ConfigureAwait(false);
+            acquiredAiSlot = true;
             if (_cases.TryGetValue(correlationId, out var latestBuffer)) related = latestBuffer.Snapshot();
             var allowedContext = new List<ContextRequestKind>();
             if (turn < 3)
@@ -510,9 +528,10 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         }
         finally
         {
-            _aiSlots.Release();
+            if (acquiredAiSlot) _aiSlots.Release();
+            Interlocked.Decrement(ref _queuedAiCases);
             _aiInFlight.TryRemove(correlationId, out _);
-            if (_pendingAiRefresh.TryRemove(correlationId, out _)
+            if (!token.IsCancellationRequested && _pendingAiRefresh.TryRemove(correlationId, out _)
                 && _cases.TryGetValue(correlationId, out var buffer))
             {
                 var updated = buffer.Snapshot();
@@ -525,6 +544,15 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     {
         var report = await reports.ReadLatestForCorrelationAsync(correlationId, token).ConfigureAwait(false);
         if (report is not null) ReportCreated?.Invoke(report);
+    }
+
+    private async Task RecordAiQueueSaturationAsync(string correlationId, RiskDecision decision,
+        IReadOnlyList<DecisionEvidence> related, CancellationToken token)
+    {
+        var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, OllamaAdvisorOptions.Default.Model, "AI_QUEUE_CAPACITY_REACHED");
+        await reports.UpdateLatestAiAdviceAsync(correlationId, failed, token).ConfigureAwait(false);
+        await PublishLatestReportAsync(correlationId, token).ConfigureAwait(false);
+        await ScheduleDeterministicFallbackActionAsync(correlationId, decision, related, token).ConfigureAwait(false);
     }
 
     private async Task ScheduleDeterministicFallbackActionAsync(string correlationId, RiskDecision decision,
@@ -570,8 +598,15 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             RiskLevel.HIGH when ownerVisuallyConfirmed => RiskLevel.ELEVATED,
             _ => technicalSeverity
         };
-        var floorApplied = technicalFloor > risk;
-        if (floorApplied) risk = technicalFloor;
+        // Ollama advises on the case, but it cannot undercut D3's deterministic
+        // policy result. That result already includes any one-level reduction
+        // supported by a recent, live D1 owner verification.
+        var deterministicFloor = technicalFloor;
+        var unknownSafetyFloor = fallback.Risk == RiskLevel.UNKNOWN
+            && (risk is RiskLevel.LOW or RiskLevel.GUARDED);
+        var floorApplied = deterministicFloor > risk || unknownSafetyFloor;
+        if (unknownSafetyFloor) risk = RiskLevel.UNKNOWN;
+        else if (floorApplied) risk = deterministicFloor;
 
         var action = ProposedAction.NONE;
         var kind = DecisionKind.MONITOR;
@@ -603,6 +638,16 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
                 break;
         }
 
+        if (floorApplied)
+        {
+            // Restore the deterministic response as well as its risk band. This
+            // prevents a low model verdict from leaving an elevated case marked
+            // as routine monitoring with no follow-up.
+            kind = fallback.Decision;
+            action = fallback.ProposedAction;
+            requiresApproval = fallback.RequiresHumanApproval;
+        }
+
         // A strong D2 finding cannot be cleared by a short model answer or familiar D1 activity.
         // A fresh, live D1 owner match may reduce it by one level, matching the deterministic policy.
         if (floorApplied && hasTechnicalFinding)
@@ -624,7 +669,11 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         // A model can propose only a closed action set; a typed action still has to satisfy D3's capability policy.
         var reasonCodes = signals.Select(x => x.ReasonCode).Where(x => !string.IsNullOrWhiteSpace(x))
             .Cast<string>().Where(IsSafeReasonCode).Distinct(StringComparer.Ordinal).ToList();
-        if (floorApplied) reasonCodes.Add(ownerVisuallyConfirmed ? "AI_RESULT_RAISED_TO_OWNER_VERIFIED_D2_FLOOR" : "AI_RESULT_RAISED_TO_D2_TECHNICAL_FLOOR");
+        if (floorApplied)
+            reasonCodes.Add(unknownSafetyFloor ? "AI_RESULT_HELD_AT_UNKNOWN_BY_DEGRADED_POLICY"
+                : technicalFloor >= fallback.Risk
+                    ? ownerVisuallyConfirmed ? "AI_RESULT_RAISED_TO_OWNER_VERIFIED_D2_FLOOR" : "AI_RESULT_RAISED_TO_D2_TECHNICAL_FLOOR"
+                    : "AI_RESULT_RAISED_TO_DETERMINISTIC_POLICY_FLOOR");
         var validEvidence = signals.SelectMany(x => x.EvidenceRefs).ToHashSet(StringComparer.Ordinal);
         // The model may cite only known evidence, and it cannot remove D1/D2 evidence from D3's final audit.
         var evidenceRefs = validEvidence.Concat(advice.EvidenceRefs.Where(validEvidence.Contains))

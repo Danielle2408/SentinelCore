@@ -40,7 +40,7 @@ Expected CLI output includes `Validation: ACCEPTED` and `Mode: SIMULATION ONLY`.
 - `src/SentinelCore.Demon3.Core/Transport`: transport abstraction, JSONL test transport and local Windows Named Pipe host (`SentinelCore.Guard`).
 - `src/SentinelCore.Demon3.Core/Decision`: deterministic fusion and risk decision policy.
 - `src/SentinelCore.Demon3.Core/Reports`: SQLite history, structured reports and French text copies.
-- `src/SentinelCore.Demon3.Core/Runtime`: continuous receive/correlate/report loop, bounded AI context rounds and typed action execution.
+- `src/SentinelCore.Demon3.Core/Runtime`: continuous receive/correlate/report loop, bounded AI context rounds, serialized Ollama inference with a fixed queue limit and typed action execution.
 - `src/SentinelCore.Demon3.Core/AI`: local primary analysis with Gemma 3 1B by default; see its README for measured latency, limitations and model selection.
 - `src/SentinelCore.Demon3.Cli`: local validation demo.
 - `tests`: validator tests.
@@ -130,3 +130,7 @@ Each report compares the new decision with the most recent decision for the same
 
 ## Known limits
 The D2 source is checked into the sibling `Demon 2` folder from GitHub branch `Demon-2`. D3 tests reference the actual D2 core and named-pipe publisher/bus, and integration tests verify handshake, finding/context exchange, D3 reports, and durable inbox replay across a D3 restart. This does not start the Windows service or test its Sysmon collection on this machine. D2 context responses contain minimized matching threat details. Production service-account isolation still needs deployment-specific configuration and verification.
+
+Ollama requests run one at a time to reduce concurrent memory use on the endpoint. D3 accepts at most eight queued cases; when the queue is full, it records `AI_QUEUE_CAPACITY_REACHED` and keeps the deterministic decision/action path. A lower Ollama risk cannot clear a strong D2 technical floor or turn a degraded/unknown case into LOW/GUARDED. D1-only behavior can still be reassessed by Ollama after useful context arrives, as intended. See [`EVALUATION_MATURITE.md`](EVALUATION_MATURITE.md).
+
+In the Centre de contrôle, open **Rapports**, select a D3 security report and choose **Exporter le dossier d’incident (.zip)**. The package contains the selected JSON/text/PDF, a chronological signal timeline and up to 49 non-synthetic reports with the same normalized signal pattern from the last seven days. `MANIFEST.json` lists the SHA-256 digest and size of each included file. Similar signal shape is a search aid, not proof that two alerts share the same cause. The PDF may include an attached identity-verification image; the export requires an explicit confirmation and destination. The package uses evidence SentinelCore already received; it does not collect a Defender investigation package, memory dump, or new endpoint telemetry, and its manifest is not a digital signature.

@@ -1570,6 +1570,101 @@ public sealed class EnvelopeValidatorTests
     }
 
     [Fact]
+    public void RoutineFamiliarD1ContextIsSessionActivityNotRiskReport()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var routine = new DecisionEvidence("HumanBehaviorMonitor", "USER_CONTEXT", "LOW", 0.9,
+            "APPLICATION_AND_HOUR_SEEN_IN_PROFILE", [], now);
+        var engine = new RiskDecisionEngine();
+        var routineDecision = engine.Evaluate("routine-context", [routine]);
+
+        Assert.False(RiskReportStore.ShouldPersistDecision(routineDecision, [routine]));
+
+        var uncertain = routine with { Severity = "UNKNOWN", ReasonCode = "D1_CONTEXT_MISSING" };
+        var uncertainDecision = engine.Evaluate("uncertain-context", [uncertain]);
+        Assert.True(RiskReportStore.ShouldPersistDecision(uncertainDecision, [uncertain]));
+
+        var technical = new DecisionEvidence("ThreatMonitor", "THREAT_FINDING", "LOW", 0.5,
+            "LOW_CONFIDENCE_FINDING", [], now);
+        var technicalDecision = engine.Evaluate("technical-finding", [technical]);
+        Assert.True(RiskReportStore.ShouldPersistDecision(technicalDecision, [technical]));
+    }
+
+    [Fact]
+    public async Task RuntimeStoresRoutineD1ContextInSessionJournalWithoutCreatingRiskReport()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var reportFolder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-routine-context-" + Guid.NewGuid().ToString("N"));
+        var pipeName = SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer.PipeName + ".routine-context-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        Task? hostTask = null;
+        try
+        {
+            await using var bus = new SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer(pipeName: pipeName);
+            var riskReports = new RiskReportStore(reportFolder);
+            var activityReports = new SentinelCore.Demon3.Core.Reports.SessionActivityReportService(reportFolder);
+            var host = new Demon3Host(bus, new RiskDecisionEngine(), riskReports,
+                new ImmediateUnavailableAdvisor(), new ActionCatalog(), sessionActivityReports: activityReports);
+            hostTask = host.RunAsync(stop.Token);
+
+            await using var d1 = new D1PipeClient(pipeName, allowIsolatedTestPipe: true);
+            await d1.ConnectAndHandshakeAsync(stop.Token);
+            await using var d2 = new NamedPipeInterDaemonBus(pipeName);
+            var now = DateTimeOffset.UtcNow;
+            await d1.SendAsync("HEARTBEAT", "routine-context-health", new { status = "READY" }, now.AddSeconds(20), stop.Token);
+            await d2.PublishAsync(InterDaemonEnvelopeFactory.Heartbeat("routine-context-health",
+                new EventSourceHealth(TelemetryState.Available, 0, null, now), 0, now), stop.Token);
+
+            await d1.SendAsync("USER_CONTEXT", "routine-context-case", new
+            {
+                schemaVersion = 1,
+                severity = "LOW",
+                confidence = 0.9,
+                reasonCode = "APPLICATION_AND_HOUR_SEEN_IN_PROFILE",
+                observedAtUtc = now,
+                applicationContext = new
+                {
+                    profileId = "PROFIL_1",
+                    observedAtUtc = now,
+                    ageSeconds = 1,
+                    foregroundApplication = "IDE",
+                    seenInLearnedHistory = true,
+                    hourCommonForApplication = true,
+                    reasonCode = "APPLICATION_AND_HOUR_SEEN_IN_PROFILE"
+                }
+            }, now.AddSeconds(20), stop.Token);
+
+            SentinelCore.Demon3.Core.Reports.SessionActivityReport? snapshot = null;
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(4);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                snapshot = await activityReports.CreateSnapshotAsync("TEST", stop.Token);
+                if (snapshot.RecentActivities.Any(item => item.MessageType == "USER_CONTEXT"
+                    && item.CorrelationId == "routine-context-case")) break;
+                await Task.Delay(40, stop.Token);
+            }
+
+            Assert.NotNull(snapshot);
+            Assert.Contains(snapshot!.RecentActivities, item => item.MessageType == "USER_CONTEXT"
+                && item.CorrelationId == "routine-context-case");
+            Assert.Empty(await riskReports.ReadRecentAsync(10, stop.Token));
+
+            stop.Cancel();
+            await hostTask;
+        }
+        finally
+        {
+            stop.Cancel();
+            if (hostTask is not null)
+            {
+                try { await hostTask; }
+                catch (OperationCanceledException) { }
+            }
+            if (Directory.Exists(reportFolder)) Directory.Delete(reportFolder, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ReportStoreExportsStructurallyValidPdfAndEmbedsDecryptableImage()
     {
         var folder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-PdfStore-" + Guid.NewGuid().ToString("N"));

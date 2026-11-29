@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
+using System.IO.Compression;
 using Microsoft.Data.Sqlite;
 using SentinelCore.Demon3.Core.Actions;
 using SentinelCore.Demon3.Core.AI;
@@ -27,6 +28,29 @@ public sealed class RiskReportStore
     public RiskReportStore(string? directory = null)
     {
         _directory = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SentinelCore", "Demon3", "reports");
+    }
+
+    /// <summary>
+    /// Routine, familiar D1 context belongs in the session activity journal, not in the
+    /// security-decision history. Keep every escalation, uncertainty, technical finding,
+    /// synthetic exercise, or proposed response as a risk report.
+    /// </summary>
+    public static bool ShouldPersistDecision(RiskDecision decision, IReadOnlyList<DecisionEvidence> signals)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        ArgumentNullException.ThrowIfNull(signals);
+
+        if (decision.ProposedAction != ProposedAction.NONE
+            || decision.Risk != RiskLevel.LOW
+            || decision.Decision != DecisionKind.MONITOR
+            || signals.Any(x => x.IsSynthetic))
+            return true;
+
+        return !(signals.Count == 1
+            && signals[0].SourceDaemon == "HumanBehaviorMonitor"
+            && signals[0].MessageType == "USER_CONTEXT"
+            && signals[0].Severity == "LOW"
+            && signals[0].ReasonCode == "APPLICATION_AND_HOUR_SEEN_IN_PROFILE");
     }
 
     public async Task<RiskReport> SaveAsync(RiskDecision decision, IReadOnlyList<DecisionEvidence> signals,
@@ -165,6 +189,134 @@ public sealed class RiskReportStore
             return true;
         }
         finally { CryptographicOperations.ZeroMemory(pdf); }
+    }
+
+    /// <summary>
+    /// Exports an analyst-ready incident package: the selected report, up to 49 recent
+    /// non-synthetic reports with the same normalized signal pattern, a chronological
+    /// JSON timeline, a readable summary, a PDF and a SHA-256 manifest.
+    /// </summary>
+    public async Task<bool> ExportInvestigationPackageAsync(Guid reportId, string destinationPath,
+        CancellationToken cancellationToken = default)
+    {
+        if (reportId == Guid.Empty) throw new ArgumentException("Identifiant de rapport requis.", nameof(reportId));
+        if (string.IsNullOrWhiteSpace(destinationPath)) throw new ArgumentException("Destination requise.", nameof(destinationPath));
+
+        RiskReport? selected;
+        IReadOnlyList<RiskReport> related;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!File.Exists(DatabasePath)) return false;
+            await using var connection = await OpenDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            await using var find = connection.CreateCommand();
+            find.CommandText = "SELECT pattern_key, report_json FROM reports WHERE report_id=$id";
+            find.Parameters.AddWithValue("$id", reportId.ToString("D"));
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return false;
+            var patternKey = reader.GetString(0);
+            try { selected = JsonSerializer.Deserialize<RiskReport>(reader.GetString(1), JsonOptions); }
+            catch (JsonException) { return false; }
+            if (selected?.ReportId != reportId) return false;
+            await reader.DisposeAsync().ConfigureAwait(false);
+
+            related = [];
+            if (patternKey.Length > 0 && selected.Signals.All(x => !x.IsSynthetic))
+            {
+                await using var matching = connection.CreateCommand();
+                matching.CommandText = "SELECT report_json FROM reports WHERE pattern_key=$pattern AND created_at_utc >= $since ORDER BY created_at_utc DESC LIMIT 200";
+                matching.Parameters.AddWithValue("$pattern", patternKey);
+                matching.Parameters.AddWithValue("$since", DateTimeOffset.UtcNow.AddDays(-7).ToString("O"));
+                var matches = new List<RiskReport>();
+                await using var matchReader = await matching.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await matchReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        if (JsonSerializer.Deserialize<RiskReport>(matchReader.GetString(0), JsonOptions) is { } item
+                            && !item.Signals.Any(x => x.IsSynthetic)) matches.Add(item);
+                    }
+                    catch (JsonException) { }
+                }
+                related = matches.Where(x => x.ReportId != selected.ReportId)
+                    .OrderByDescending(x => x.CreatedAtUtc).Take(49).ToArray();
+            }
+        }
+        finally { _gate.Release(); }
+
+        var pdf = await CreatePdfAsync(reportId, cancellationToken).ConfigureAwait(false);
+        if (pdf is null) return false;
+        var entries = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            ["rapport-principal.json"] = JsonSerializer.SerializeToUtf8Bytes(selected, JsonOptions),
+            ["rapport-principal.txt"] = Encoding.UTF8.GetBytes(ToFrenchText(selected)),
+            ["rapport-principal.pdf"] = pdf,
+            ["chronologie.json"] = JsonSerializer.SerializeToUtf8Bytes(
+                related.Append(selected).OrderBy(x => x.CreatedAtUtc).Select(x => new
+                {
+                    x.ReportId,
+                    x.CreatedAtUtc,
+                    x.Decision.CorrelationId,
+                    risk = x.Decision.Risk.ToString(),
+                    decision = x.Decision.Decision.ToString(),
+                    signals = x.Signals.OrderBy(s => s.ObservedAtUtc).Select(s => new
+                    {
+                        s.ObservedAtUtc, s.SourceDaemon, s.MessageType, s.Severity, s.ReasonCode,
+                        s.EvidenceRefs, s.ContextSummary
+                    })
+                }), JsonOptions)
+        };
+        foreach (var (index, report) in related.OrderBy(x => x.CreatedAtUtc).Select((item, index) => (index, item)))
+            entries[$"rapports-lies/rapport-{index + 1:D2}.json"] = JsonSerializer.SerializeToUtf8Bytes(report, JsonOptions);
+
+        var manifest = new
+        {
+            schemaVersion = 1,
+            packageType = "SENTINELCORE_D3_INVESTIGATION",
+            generatedAtUtc = DateTimeOffset.UtcNow,
+            selectedReportId = selected.ReportId,
+            selectedCorrelationId = selected.Decision.CorrelationId,
+            matchingReportCount = related.Count,
+            relationship = "Même empreinte de signaux D1/D2 dans les sept derniers jours; cela indique une forme similaire, pas une identité certaine d’incident.",
+            contents = entries.Select(entry => new
+            {
+                path = entry.Key,
+                sizeBytes = entry.Value.Length,
+                sha256 = Convert.ToHexString(SHA256.HashData(entry.Value))
+            }).ToArray()
+        };
+        entries["MANIFEST.json"] = JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions);
+
+        var fullPath = Path.GetFullPath(destinationPath);
+        var directory = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(directory)) throw new ArgumentException("Destination ZIP invalide.", nameof(destinationPath));
+        Directory.CreateDirectory(directory);
+        var temporaryPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using (var file = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            using (var archive = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var (path, contents) in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var entry = archive.CreateEntry(path, CompressionLevel.Optimal);
+                    await using var output = entry.Open();
+                    await output.WriteAsync(contents, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, fullPath, overwrite: true);
+            return true;
+        }
+        finally
+        {
+            foreach (var contents in entries.Values)
+                CryptographicOperations.ZeroMemory(contents);
+            try { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
+            catch (IOException) { }
+        }
     }
 
     private byte[]? TryReadVisualEvidence(RiskReport report)

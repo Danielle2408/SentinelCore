@@ -93,19 +93,22 @@ if (args.Length >= 1 && args[0] == "--serve")
     var host = new Demon3Host(pipe, new RiskDecisionEngine(), reportStore, advisor,
         new ActionCatalog(actionMode), sessionActivityReports: sessionActivityReports);
     using var telegramHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
-    var telegramAlerts = new TelegramReportNotifier(reportStore, new TelegramAlertSettingsStore(),
+    var telegramSettingsStore = new TelegramAlertSettingsStore();
+    var telegramReady = telegramSettingsStore.Load() is { Enabled: true };
+    var telegramAlerts = new TelegramReportNotifier(reportStore, telegramSettingsStore,
         new TelegramBotApiClient(telegramHttp), notice => Console.WriteLine($"{DateTimeOffset.UtcNow:O} | INFO | {notice}"));
     host.ReportCreated += report => Console.WriteLine($"{report.CreatedAtUtc:O} | {report.Decision.CorrelationId} | {report.Decision.Risk} | {report.Decision.Decision} | comparaison {report.Comparison.Result}");
     host.ReportCreated += report => { telegramAlerts.QueueIfImportant(report); };
     host.OperationalNotice += notice => Console.WriteLine($"{DateTimeOffset.UtcNow:O} | INFO | {notice}");
     Console.WriteLine("Les rapports seront enregistrés dans : " + reportsDirectory);
     Console.WriteLine("Les rapports d’activité de session (démarrage, instantanés périodiques et arrêt normal) utilisent le même dossier.");
+    Console.WriteLine(telegramReady
+        ? "Telegram activé : rapports PDF pour HIGH/CRITICAL et cas ELEVATED non clarifiés par Ollama; simulations exclues."
+        : "Telegram désactivé ou configuration illisible : aucun rapport de risque ne sera envoyé.");
     Console.WriteLine($"Modèle Ollama : {selectedModel}. Mesures : {(actionMode == ActionCatalogMode.SimulationOnly ? "simulation" : "analyse rapide Microsoft Defender autorisée")}; confinement toujours bloqué sans validation propriétaire. Tape STOP ou Ctrl+C pour arrêter.");
     // Start the IPC host before the asynchronous console reader. The latter can occupy the
     // initial worker scheduled for pipe startup on Windows, leaving a falsely-ready listener.
     var hostTask = host.RunAsync(stop.Token);
-    var stopReader = ReadStopCommandAsync(stop);
-    var telegramTask = telegramAlerts.RunAsync(stop.Token);
     WindowsShutdownMonitor? shutdownMonitor = null;
     try
     {
@@ -128,14 +131,22 @@ if (args.Length >= 1 && args[0] == "--serve")
     }
     catch (Exception exception)
     { Console.WriteLine($"{DateTimeOffset.UtcNow:O} | WARNING | Veille de fermeture Windows indisponible : {exception.GetType().Name}."); }
+    // BackgroundProtectionHost sends STOP through redirected stdin, so keep this reader in
+    // every mode. Isolate a potentially blocking read and bound how long shutdown awaits it.
+    var stopReader = Task.Run(() => ReadStopCommandAsync(stop));
+    // Arm the Windows session hook before the notifier starts any synchronous journal work.
+    // A slow or locked Telegram outbox must not leave a running protection host without its
+    // pre-shutdown activity snapshot.
+    var telegramTask = telegramAlerts.RunAsync(stop.Token);
     try { await hostTask; }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     finally
     {
         shutdownMonitor?.Dispose();
         stop.Cancel();
-        try { await stopReader; }
+        try { await stopReader.WaitAsync(TimeSpan.FromSeconds(1)); }
         catch (OperationCanceledException) { }
+        catch (TimeoutException) { }
         try { await telegramTask; }
         catch (OperationCanceledException) { }
     }
