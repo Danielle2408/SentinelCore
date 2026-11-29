@@ -1,0 +1,161 @@
+SENTINELCORE — COMPORTEMENT ATTENDU ET PLAN DE TEST
+Version de travail : 28 novembre 2026
+Document préparatoire — comportement décrit à partir du code et de la documentation présents dans le workspace.
+
+BUT DU DOCUMENT
+Décrire simplement ce que SentinelCore fait lorsqu’un événement survient et ce qu’un testeur doit observer. Le document sépare ce qui est présent dans le code, ce qui est actif dans l’application lancée et les améliorations proposées.
+
+RÈGLE DE TEST
+Un scénario synthétique valide le traitement d’un exemple. Il ne prouve pas la détection d’une vraie menace. Un événement absent peut signifier « source indisponible » et doit être présenté comme une couverture inconnue ou dégradée, jamais comme une preuve que le PC est propre.
+
+1. VUE D’ENSEMBLE : QUI FAIT QUOI ?
+D1 observe le contexte humain et les habitudes d’un profil.
+D2 lit les événements techniques Windows, applique des règles et peut demander à Microsoft Defender d’analyser un nouveau lecteur amovible détecté.
+D3 rassemble les constats D1 et D2, évalue le risque, demande du contexte ou une vérification visuelle au besoin, puis applique seulement les actions déjà autorisées par son catalogue.
+Ollama est un conseiller local facultatif pour les cas ambigus. Il peut expliquer et proposer, mais ne lance pas librement du code ou une commande.
+Le Centre présente l’état des démons, les événements et les rapports.
+
+Flux général :
+Windows / D1 ──constats minimisés──┐
+                                  ├──> D3 : corrélation, décision, rapport
+Windows / D2 ──constats minimisés──┘              │
+                              demande de contexte ─┤──> D1 ou D2
+                              cas ambigu ──────────┴──> Ollama (facultatif)
+D3 → actions autorisées seulement; le résultat est ajouté au rapport.
+
+Les démons échangent par enveloppes JSON versionnées sur le canal local Windows « SentinelCore.Guard ». Les messages d’une même affaire partagent un correlationId. D2 attend l’accusé de réception (ACK), réessaie au plus trois fois et conserve les messages en attente dans une file durable bornée. Des fichiers JSONL servent aux tests; ce n’est pas le transport de production.
+
+2. COMPORTEMENT D1 — HABITUDES ET IDENTITÉ
+D1 démarre la collecte seulement après authentification, autorisation et démarrage explicite. La collecte d’apprentissage n’est pas encore un service Windows autonome avant l’ouverture de session.
+Il apprend par profil à partir de résumés : périodes d’activité, heure/jour, application au premier plan, catégories de ressources, fréquence et rythme de frappe, durées d’appui, pauses, déplacement et vitesse de la souris, clics, utilisation CPU/mémoire. D1 ne stocke pas le texte tapé ni les caractères. Les événements d’entrée bruts servent au calcul puis sont effacés; leur historique temporaire est limité à 24 heures. Les profils restent séparés.
+À la validation comportementale, D1 peut signaler une divergence par rapport au profil. C’est un élément de contexte pour D3, pas une preuve suffisante d’attaque.
+Le module de reconnaissance faciale local utilise une capture caméra pendant un parcours de vérification visible et répond à une demande D3 corrélée. Il peut répondre MATCH, NON_MATCH ou INDETERMINATE. Une caméra absente, un visage trop petit ou une vérification de présence non concluante doit produire INDETERMINATE, pas MATCH. Le résultat visuel ne supprime jamais un signal technique de D2.
+Exemple : D2 voit un téléchargement anormal; D3 demande à D1 le contexte de session. Une session propriétaire cohérente réduit éventuellement une partie de l’incertitude, mais ne rend pas le téléchargement automatiquement sûr.
+
+À vérifier : authentification, refus d’un ticket expiré/réutilisé, démarrage/arrêt explicite, persistance SQLite, séparation des profils, expiration des données d’entrée, disponibilité caméra, résultat visuel corrélé et comportement en cas de réponse tardive.
+
+3. COMPORTEMENT D2 — MENACES TECHNIQUES WINDOWS
+D2 observe les journaux Windows configurés :
+- Sysmon, s’il est installé et configuré : démarrage de processus, certains événements de fichiers/téléchargement, réseau/DNS, registre/persistance et changements de configuration;
+- Microsoft Defender Operational : détection (1116), action prise (1117), protection temps réel désactivée (5001) et analyse antispyware désactivée (5010);
+- PowerShell Operational 4104, si Script Block Logging est disponible : le texte est inspecté en mémoire afin de réduire les motifs à des catégories fixes; D2 ne transmet pas le script brut.
+La présence de ces journaux dépend de la configuration Windows. D2 doit signaler les sources absentes, les erreurs, les événements rejetés et les pertes. Il ne doit pas afficher « protégé » simplement parce qu’aucun événement n’est arrivé.
+D2 normalise les événements et applique des règles déterministes. Un événement isolé (par exemple un script PowerShell courant) n’est pas automatiquement une infection; certaines combinaisons de signaux créent un constat à examiner. D2 publie le constat à D3, mais ne bloque pas et ne supprime pas lui-même un fichier.
+
+LECTEURS AMOVIBLES — PRÉSENT DANS LE CODE DE TRAVAIL
+Pendant que D2 tourne, il vérifie environ toutes les quatre secondes les volumes prêts que Windows classe comme amovibles. Pour un nouveau lecteur, il met une demande de scan en file et lance MpCmdRun de Microsoft Defender sur la racine du lecteur, un scan à la fois, avec un délai maximal de deux heures. Un échec d’accès, un Defender indisponible ou un scan interrompu doit rester un résultat « échec/inconnu », pas « propre ». Certains SSD USB déclarés par Windows comme disques fixes peuvent ne pas être détectés par cette première version.
+D2 écrit un rapport JSON local : état, lecteur, heures, code de sortie, compte et catégories de détections liées à la période; pas de noms de menace ni de chemins de fichiers individuels. Le Centre peut l’afficher dans la page Rapports et dans les activités après la mise à jour correspondante.
+État d’activation important : la compilation Debug et les contrôles de code du lecteur amovible ont réussi dans le workspace, mais les anciens processus Release déjà ouverts doivent être redémarrés sur un build Release récent pour charger cette nouveauté. Aucun scan de clé USB réelle n’a encore validé le parcours complet sur cette machine. Ne pas confondre le code compilé avec une fonction déjà active dans l’instance installée.
+
+PROTECTION WEB D2 — NOUVELLE INTÉGRATION AU CODE
+D2 écoute aussi les événements Microsoft Defender Network Protection 1125 (mode audit) et 1126 (mode blocage). Il conserve seulement le mode, une catégorie de menace normalisée, le nom d’hôte si Windows l’a fourni et un nom d’application limité. Le chemin complet, les paramètres de requête et le XML brut ne sont pas enregistrés. Chaque événement reconnu produit un constat D2 envoyé à D3; ces signalements peuvent déclencher l’analyse Ollama en arrière-plan.
+Cette protection n’ajoute aucun appel IA à chaque clic. C’est Defender qui vérifie et bloque l’accès; D2 observe le résultat dans le journal Windows, puis D3 peut demander à Ollama d’évaluer ce signal avec le contexte disponible.
+Prérequis : activer Network Protection dans une configuration Windows compatible et garder Microsoft Defender actif. L’application ne change pas seule une politique de sécurité au niveau du système. 1125 signifie « signalé en mode audit, pas bloqué »; 1126 signifie « bloqué par Defender ».
+Limites : Edge utilise SmartScreen et n’est pas couvert par Network Protection selon Microsoft; les protections natives d’Edge doivent rester actives. Les autres navigateurs ont besoin du mode blocage pour appliquer la protection; l’inspection des domaines HTTPS peut aussi dépendre de la désactivation de QUIC et d’Encrypted Client Hello. SentinelCore ne change pas ces réglages. Cette source ne donne pas un verdict à chaque URL inconnue et ne fournit pas l’historique de chaque lien consulté. Une extension qui avertit avant l’ouverture d’un lien inconnu reste une amélioration distincte.
+Références Microsoft : https://learn.microsoft.com/en-us/defender-endpoint/network-protection et https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/
+
+4. COMPORTEMENT D3 — RISQUE, CONSEIL IA ET ACTIONS
+D3 regroupe les événements associés, demande à D1 ou D2 uniquement les détails autorisés, et conserve une décision ainsi qu’un rapport local. Une lacune de télémétrie peut maintenir le risque à UNKNOWN/SAFE_DEGRADED : cela signifie « les éléments ne suffisent pas », pas « aucune menace ».
+Ollama peut être lancé/consulté par le Centre si configuré et si un modèle local existe. Quand le modèle ne répond pas, fournit un JSON invalide ou dépasse le délai, D3 doit revenir aux règles déterministes et signaler que l’avis IA n’est pas disponible.
+Les suggestions IA doivent être typées et validées par D3. Un texte libre ou du code généré ne devient jamais une action exécutable. Le catalogue contient une analyse rapide Defender activable avec le mode et l’approbation appropriés; confinement/quarantaine, arrêt de processus et isolement réseau ne sont pas disponibles.
+Une confirmation visuelle du propriétaire peut réduire un niveau de risque selon les règles; elle ne doit pas annuler une détection technique D2.
+Les rapports d’activité peuvent consigner une session sans menace; une coupure brutale peut empêcher le rapport final, donc des instantanés périodiques sont utiles.
+
+5. PROPOSITION CONCRÈTE POUR D2 ET LES LIENS WEB (À CONSTRUIRE)
+État de la première intégration : le code D2 écoute maintenant les événements Defender Network Protection 1125/1126 et les transmet via ses règles à D3. Cette étape ne configure pas elle-même Network Protection. L’extension browser et la vérification proactive des liens inconnus restent à construire.
+État de configuration observé sur ce PC le 28 novembre 2026 : Microsoft Defender et sa protection temps réel sont actifs; l’utilisateur a activé Network Protection après le premier relevé et la vérification retourne maintenant `EnableNetworkProtection=1` (mode blocage). `MAPSReporting=0` reste la valeur observée. Le service Sysmon est installé, en cours d’exécution et configuré pour démarrer automatiquement; l’accès au détail d’état du journal Sysmon a été refusé au contrôle courant, donc il faut encore confirmer les événements effectivement lisibles par D2. La nouvelle intégration est compilée en Debug; les processus Release déjà ouverts doivent être reconstruits/redémarrés pour la charger.
+Objectif : empêcher ou signaler une navigation risquée avant que la personne saisisse des identifiants ou télécharge un fichier, sans prétendre que SentinelCore remplace SmartScreen ou les protections du navigateur.
+
+ARCHITECTURE RECOMMANDÉE, EN ÉTAPES
+A. Garder activées les protections intégrées au navigateur et à Microsoft Defender SmartScreen. Elles sont la première barrière et affichent déjà des avertissements contre des sites d’hameçonnage ou malveillants.
+B. Ajouter une extension SentinelCore pour Edge et Chrome (commencer par un navigateur). Elle observe les navigations et redirections et applique quelques règles locales rapides. Pour une URL connue comme dangereuse, elle bloque la navigation et affiche une page SentinelCore claire. Pour un site inconnu ou une vérification distante indisponible, elle présente une alerte explicite avec les choix « revenir » ou « continuer une fois »; HTTPS ne signifie pas que le site est fiable.
+C. L’extension envoie un événement minimal au pont local SentinelCore via Native Messaging : domaine normalisé, catégorie/résultat, type de navigation (clic, saisie, redirection), horodatage et correlationId. Ne pas transmettre les cookies, mots de passe, contenus des formulaires, texte de page ni historique complet. Une politique séparée décidera si le chemin URL, qui peut contenir des données privées, est enregistré; choix recommandé : ne pas le conserver.
+D. Le pont Native Messaging valide l’identité de l’extension et la forme des messages, puis relaie le constat à D2. L’extension ne doit pas ouvrir directement le Named Pipe de D2/D3. D2 normalise WEB_NAVIGATION, WEB_REPUTATION et WEB_REDIRECT, les enregistre et les transmet à D3.
+E. D3 corrèle avec le contexte D1 et les événements D2. Exemple : domaine d’hameçonnage + démarrage d’un téléchargement + forte déviation de session = risque plus élevé; navigation inconnue seule = prudence et demande de contexte, pas verdict d’infection.
+F. L’interface montre le domaine, le motif, la source de réputation, la décision (bloquée / avertie / autorisée une fois), l’heure et les événements associés. Le rapport conserve la raison et le statut de vérification.
+
+RÉPUTATION ET CONFIDENTIALITÉ
+- SmartScreen reste le contrôle intégré recommandé sur Edge/Windows.
+- Google Safe Browsing propose des moyens de vérification, mais l’utilisation de son API exige de respecter ses conditions et de décider clairement quelles URL sont envoyées au service. Ne pas envoyer automatiquement toute la navigation sans choix explicite de confidentialité.
+- D’abord implémenter une liste locale signée/mise à jour et utiliser les verdicts natifs du navigateur/Defender; ajouter ensuite, si nécessaire, un fournisseur externe optionnel avec paramètres, cache, délais et politique de données expliqués.
+- Pas d’interception TLS, certificat racine SentinelCore ni déchiffrement HTTPS dans la première version. L’extension peut vérifier l’URL de navigation sans inspecter le contenu privé de page.
+- Les API d’extension et leurs permissions varient par navigateur/version; fixer les navigateurs ciblés avant le développement et valider installation et distribution.
+- Cette architecture ne couvre pas automatiquement les liens ouverts dans toutes les applications (courriel, messagerie, QR code). Une étape ultérieure peut contrôler l’URL avant ouverture depuis le presse-papiers ou un composant shell, sans collecter le contenu des messages.
+
+Explication simple : le navigateur est le guichet de contrôle des sites. SentinelCore reçoit un petit billet d’alerte (« cette adresse a été bloquée »), pas le contenu privé de la page.
+
+6. PLAN DE TEST FONCTIONNEL — CAS À JOUER
+Pour chaque essai, noter : prérequis, action, résultat attendu dans D1/D2/D3, rapport créé, temps de réaction et données effectivement enregistrées.
+
+A. D1 / COMPORTEMENT ET IDENTITÉ
+1. Démarrer l’apprentissage après authentification : collecte active et mesures enregistrées pour le bon profil.
+2. Refuser ou expirer le ticket d’autorisation : aucune collecte ne démarre.
+3. Profil avec activité habituelle : contexte normal transmis sans texte clavier.
+4. Activité clavier/souris différente : divergence signalée et envoyée à D3, sans déclarer à elle seule un malware.
+5. Profil secondaire sélectionné : données isolées du profil principal.
+6. Caméra désactivée : réponse visuelle INDETERMINATE, le flux D3 continue avec cette incertitude.
+7. Pas de visage / capture insuffisante / présence non confirmée : aucun MATCH.
+8. MATCH du profil enrôlé : signal corrélé; une alerte technique D2 garde son niveau plancher.
+
+B. D2 / ÉVÉNEMENTS ET SANTÉ DES SOURCES
+9. Rejouer un événement bénin Sysmon : normalisation; aucun finding excessif.
+10. Rejouer une combinaison fixture suspecte : finding D2 avec règle, sévérité et correlationId; D3 reçoit et accuse réception.
+11. Démarrer sans Sysmon : source visible comme indisponible/dégradée; aucune affirmation de couverture complète.
+12. Démarrer sans 4104 : source indisponible/dégradée; aucun script inventé dans la base.
+13. Rejouer Defender 1116 et 1117 : détection et action distinguées; transmission minimisée.
+14. Événement malformé ou doublon : rejet/déduplication, pipeline toujours utilisable, lacune rapportée.
+15. Couper D3/son canal pendant publication : D2 indique l’échec, conserve/réessaie selon la file; la reprise produit un ACK sans doublon.
+16. Network Protection en mode audit : événement 1125 normalisé et transmis comme signal moyen; le rapport précise que le blocage n’est pas confirmé.
+17. Network Protection en mode blocage : événement 1126 normalisé et transmis comme signal élevé; D3 reçoit le cas et peut consulter Ollama en arrière-plan.
+18. Événement 1125/1126 sans URL exploitable : événement accepté, catégorie conservée si disponible, domaine noté indisponible; aucune adresse n’est inventée.
+19. Network Protection désactivée ou non configurée : absence d’événement n’est pas présentée comme une preuve de protection; les protections natives du navigateur restent nécessaires.
+20. Insérer un lecteur amovible avec Defender disponible : état « démarré », puis fin ou détection; rapport JSON et événement visibles.
+21. Defender refuse l’accès ou est indisponible : rapport « échec/inconnu », aucune conclusion « propre ».
+22. Arrêter D2 pendant scan : rapport interrompu/inconnu et état visible.
+23. Brancher un SSD USB classé disque fixe : documenter la limite actuelle de détection.
+
+C. D3 / DÉCISION, RAPPORTS ET IA
+24. Aucun signal : rapport d’activité/session sans menace au moment demandé.
+25. Signaux D1 et D2 même correlationId : un dossier cohérent, ordre temporel lisible.
+26. UNKNOWN causé par télémétrie absente : rapport précisant ce qui manque.
+27. Ollama arrêté : verdict déterministe de secours, aucun blocage de la pipeline.
+28. Ollama répond avec JSON invalide ou proposition hors catalogue : proposition rejetée, aucun code exécuté.
+29. Scan Defender désactivé ou non approuvé : aucune commande de scan lancée.
+30. Scan autorisé : état d’exécution et résultat ajoutés au rapport.
+31. Erreur Telegram / absence Internet : rapport local conservé, alerte externe marquée échouée, sans effacer le rapport.
+
+D. WEB — APRÈS IMPLÉMENTATION DE L’EXTENSION
+32. URL sûre de test : navigation permise; aucun contenu/formulaire transmis.
+33. URL officielle de test Safe Browsing : avertissement natif du navigateur ou événement Defender, sans visiter un site malveillant réel.
+34. Domaine inconnu : avertissement de prudence; « continuer une fois » exige un clic explicite et est rapporté.
+35. Redirection d’un raccourcisseur vers un domaine à risque : contrôler la destination finale avant affichage et lier les deux événements.
+36. Domaine ressemblant, domaine internationalisé, adresse IP brute, port inhabituel, HTTP : parsing robuste; ne pas autoriser uniquement parce qu’un cadenas HTTPS est affiché.
+37. Réputation distante hors délai / hors ligne : résultat « inconnu » et choix utilisateur, jamais « site sûr ».
+38. Faux positif/allow once : autorisation limitée à cette navigation, journalisée, pas de liste blanche permanente involontaire.
+39. Extension ou Native Messaging indisponible : SmartScreen/Safe Browsing reste actif; le Centre indique que la surveillance Web SentinelCore est indisponible.
+
+Ces cas doivent être automatisés avec fixtures sans danger puis complétés par quelques essais réels sur un poste de test. N’utiliser que des pages de test officielles pour vérifier les avertissements; ne pas ouvrir de liens de phishing/malware en circulation.
+
+7. PRIORITÉS DE DÉVELOPPEMENT PROPOSÉES
+1. Valider la build Release actuelle, les trois démons actifs et la génération du rapport d’activité.
+2. Rendre observable la santé de chaque source D2 et du transport; faire passer les fixtures de bout en bout et vérifier les ACK dans l’interface.
+3. Valider D2→Defender avec un lecteur USB bénin dédié, les droits du processus, le rapport, l’arrêt et les erreurs; vérifier les limites de classification de lecteurs.
+4. Concevoir le contrat WebNavigation et le pont Native Messaging avec permissions minimales.
+5. Pour avertir sur un lien inconnu avant ouverture, ajouter ensuite une extension Edge/Chrome : permissions minimales, interstitiel explicite, contrôle des redirections, résultat inconnu hors ligne, transport vers D2 et rapport du Centre. Ce volet n’est pas encore implémenté.
+6. Ajouter une réputation externe facultative seulement après définition de confidentialité, cache, conditions d’utilisation et gestion hors ligne.
+7. Ajouter d’autres navigateurs/applications et les tests de performance après stabilité du premier parcours.
+
+SOURCES EN LIGNE À CONSULTER
+- Microsoft Defender Network Protection (couverture, prérequis et événements 1125/1126) : https://learn.microsoft.com/en-us/defender-endpoint/network-protection
+- Activation de Network Protection : https://learn.microsoft.com/en-us/defender-endpoint/enable-network-protection
+- Microsoft Defender SmartScreen : https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/
+Microsoft Defender SmartScreen : https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/
+Microsoft Edge et SmartScreen : https://learn.microsoft.com/en-us/deployedge/microsoft-edge-security-smartscreen
+Chrome extensions — événements de navigation : https://developer.chrome.com/docs/extensions/reference/api/webNavigation
+Chrome extensions — règles declarativeNetRequest : https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest/
+Chrome extensions — Native Messaging : https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging
+Google Safe Browsing API v5 : https://developers.google.com/safe-browsing/reference
+Conditions d’utilisation Google Safe Browsing : https://developers.google.com/safe-browsing/terms
+Limite de visibilité des URL HTTPS (Microsoft) : https://learn.microsoft.com/en-us/entra/global-secure-access/tutorial-internet-access-url-filtering
+
+FIN

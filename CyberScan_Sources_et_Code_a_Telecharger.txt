@@ -1,0 +1,470 @@
+CYBERSCAN — SOURCES OPEN SOURCE À TÉLÉCHARGER
+Document de repérage — 20 novembre 2026
+
+OBJECTIF
+Ce document recense les projets existants pouvant servir de base à CyberScan. Pour chaque source :
+- finalité : ce que le projet apporte ;
+- partie à télécharger : dépôt, répertoire ou composant à examiner ;
+- utilisation prévue : comment l'intégrer dans CyberScan.
+
+IMPORTANT AVANT TOUT TÉLÉCHARGEMENT
+1. Ne pas fusionner tous les dépôts dans un seul programme.
+2. Télécharger d'abord les dépôts prioritaires, puis auditer le code, les licences, les dépendances, la maintenance et les performances.
+3. La licence du code et celle des modèles de machine learning peuvent être différentes.
+4. Ne pas redistribuer un composant sans avoir vérifié les obligations de sa licence.
+5. Les chemins de fichiers indiqués ci-dessous sont des zones à examiner, pas une garantie que chaque fichier existe sous ce nom dans toutes les versions. Vérifier l'arborescence de la version téléchargée.
+6. CyberScan doit garder ses protections déterministes opérationnelles même si Ollama ou le modèle IA est arrêté.
+
+======================================================================
+1. COLLECTE ET SURVEILLANCE DE LA MACHINE
+======================================================================
+
+SOURCE : WAZUH
+Dépôt : https://github.com/wazuh/wazuh
+Finalité :
+- Surveillance de l'intégrité des fichiers.
+- Collecte et analyse de journaux.
+- Inventaire logiciel et matériel.
+- Détection de configurations et événements suspects.
+- Mécanismes de réponse active.
+
+Partie du code à télécharger / examiner :
+- Le dépôt principal Wazuh.
+- Les composants de l'agent Windows.
+- Les modules de collecte des journaux et de surveillance d'intégrité.
+- Les modules d'inventaire et de réponse active.
+- Les tests associés aux fonctions retenues.
+
+Utilisation prévue dans CyberScan :
+- Étudier et réutiliser, si la licence et l'architecture le permettent, les mécanismes de collecte et de surveillance.
+- Ne pas embarquer toute la plateforme Wazuh si seuls quelques modules sont nécessaires.
+- Comparer son agent avec le capteur Windows CyberScan avant de choisir une intégration.
+
+Licence :
+- Le dépôt principal et les dépôts séparés de l'organisation peuvent avoir des licences différentes. Vérifier le fichier LICENSE du dépôt exact et de chaque composant retenu.
+
+======================================================================
+
+SOURCE : KIZASHI
+Dépôt : https://github.com/kizashi-labs/kizashi
+Finalité :
+- Projet EDR open source orienté Windows.
+- Collecte d'événements système, notamment via ETW.
+- Surveillance de processus, réseau, fichiers, registre, DNS et authentification selon les fonctions disponibles.
+- Détection par règles et indicateurs.
+
+Partie du code à télécharger / examiner :
+- Le collecteur ETW.
+- Les modules de collecte des processus et événements Windows.
+- Les règles de détection et leur moteur d'évaluation.
+- Les modules de corrélation et de baseline statistique.
+- Les tests, exemples de configuration et documentation d'installation.
+
+Utilisation prévue dans CyberScan :
+- Étudier l'architecture d'un EDR Windows.
+- Réutiliser uniquement les composants qui sont suffisamment mûrs, testés et compatibles avec le modèle de sécurité CyberScan.
+- Ne pas le considérer comme prêt pour la production sans audit et tests indépendants.
+
+Licence :
+- Vérifier AGPL-3.0 et ses conséquences avant toute intégration ou redistribution.
+
+======================================================================
+
+SOURCE : OSQUERY
+Dépôt : https://github.com/osquery/osquery
+Finalité :
+- Interroger le système d'exploitation avec des requêtes structurées.
+- Obtenir des informations sur les processus, utilisateurs, services, logiciels installés et paramètres système.
+- Réaliser des investigations et inventaires.
+
+Partie du code à télécharger / examiner :
+- Le code du moteur osquery.
+- Les tables Windows utiles à CyberScan.
+- Les extensions et exemples de requêtes.
+- Les tests relatifs aux tables Windows utilisées.
+
+Utilisation prévue dans CyberScan :
+- Fournir des informations contextuelles lors d'une enquête.
+- Réaliser des inventaires ponctuels ou périodiques.
+- Ne pas utiliser osquery comme unique mécanisme de détection temps réel.
+
+Licence :
+- Vérifier les conditions exactes de la version retenue (notamment les options Apache-2.0 / GPL-2.0-only indiquées par le projet).
+
+======================================================================
+2. ANALYSE ANTIVIRUS ET DÉTECTION PAR SIGNATURES
+======================================================================
+
+SOURCE : CLAMAV
+Dépôt : https://github.com/Cisco-Talos/clamav
+Finalité :
+- Analyse antivirus de fichiers.
+- Détection de menaces à partir de signatures.
+- Analyse de fichiers et de formats/archives pris en charge.
+
+Partie du code à télécharger / examiner :
+- Le moteur d'analyse.
+- Le traitement des signatures et bases de détection.
+- Les interfaces de ligne de commande et bibliothèques utiles.
+- Les composants nécessaires à la compilation et à l'exécution sous Windows.
+- Les tests et corpus de validation autorisés.
+
+Utilisation prévue dans CyberScan :
+- Ajouter une analyse antivirus classique des fichiers.
+- Déclencher une analyse ciblée lorsqu'un fichier est créé, téléchargé ou exécuté.
+- Ne pas lancer une analyse complète du disque en continu : utiliser une planification et des priorités.
+
+Licence :
+- GPL-2.0. Étudier attentivement les obligations de redistribution et d'intégration avant de l'incorporer à un produit propriétaire.
+
+======================================================================
+
+SOURCE : YARA
+Dépôt : https://github.com/VirusTotal/yara
+Finalité :
+- Rechercher des motifs caractéristiques dans des fichiers ou contenus.
+- Évaluer des règles de détection personnalisées.
+- Compléter les signatures antivirus par des règles adaptées à CyberScan.
+
+Partie du code à télécharger / examiner :
+- Le moteur YARA.
+- Les API et interfaces utiles depuis C/C++ ou le langage d'intégration retenu.
+- Les règles d'exemple.
+- Les tests du moteur.
+- Les outils de compilation pour Windows.
+
+Utilisation prévue dans CyberScan :
+- Créer un module de détection de fichiers suspects.
+- Charger des règles signées et versionnées.
+- Limiter la taille des fichiers, le temps d'analyse et les ressources consommées.
+
+Licence :
+- BSD-3-Clause (vérifier le fichier LICENSE de la version téléchargée).
+
+======================================================================
+3. DÉTECTION COMPORTEMENTALE ET RÈGLES
+======================================================================
+
+SOURCE : SIGMA
+Dépôt : https://github.com/SigmaHQ/sigma
+Finalité :
+- Bibliothèque de règles de détection décrivant des comportements suspects dans les journaux.
+- Détection de techniques et séquences associées à des attaques.
+- Base de départ pour les règles comportementales CyberScan.
+
+Partie du code à télécharger / examiner :
+- Le répertoire des règles Windows.
+- Les règles relatives à Sysmon, PowerShell, processus, authentification, registre et réseau.
+- Les règles de test et les métadonnées.
+- Les règles adaptées aux journaux réellement collectés par CyberScan.
+
+Utilisation prévue dans CyberScan :
+- Sélectionner et adapter les règles pertinentes.
+- Convertir les règles vers le format du moteur CyberScan avec un convertisseur compatible.
+- Associer chaque règle à une source d'événement effectivement disponible.
+- Éviter de charger toutes les règles sans filtrage.
+
+ATTENTION :
+- Sigma est principalement un format et un catalogue de règles ; ce n'est pas, à lui seul, un moteur complet d'exécution.
+- Étudier pySigma et les backends compatibles si un convertisseur est nécessaire.
+- Vérifier la Detection Rule License (DRL) et les obligations d'attribution avant redistribution.
+
+======================================================================
+
+SOURCE : MICROSOFT SYSMON
+Page officielle : https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon
+Finalité :
+- Générer des événements détaillés sur les processus, connexions réseau, chargements et autres activités Windows.
+- Aider à construire et tester les règles de détection.
+
+Partie à télécharger :
+- Le programme Sysmon officiel pour Windows.
+- La documentation de configuration.
+- Les exemples de configuration réputés et maintenus, après audit.
+
+Utilisation prévue dans CyberScan :
+- Outil de collecte et de laboratoire pour les premiers tests.
+- Source d'événements pour valider les règles Sigma.
+- Comparaison avec une collecte ETW native CyberScan.
+
+ATTENTION :
+- Sysmon est un outil Microsoft distribué officiellement ; ce n'est pas un dépôt open source GitHub dont CyberScan pourrait simplement reprendre le code source.
+- Ne pas confondre installation de Sysmon et intégration de son code dans CyberScan.
+
+======================================================================
+4. ENQUÊTE ET ANALYSE FORENSIQUE
+======================================================================
+
+SOURCE : VELOCIRAPTOR
+Dépôt : https://github.com/Velocidex/velociraptor
+Finalité :
+- Collecte d'artefacts et investigations sur les postes.
+- Recherches forensiques à l'aide de VQL.
+- Collecte ciblée pour comprendre un incident.
+
+Partie du code à télécharger / examiner :
+- Le client Windows.
+- Les artefacts Windows pertinents.
+- Les exemples VQL.
+- Les mécanismes de collecte, de transport et de stockage utiles.
+- Les tests et la documentation de déploiement.
+
+Utilisation prévue dans CyberScan :
+- Outil d'investigation complémentaire, éventuellement lancé à la demande.
+- Aide à la collecte de preuves après une alerte.
+- Ne pas le placer automatiquement dans le chemin critique de protection temps réel.
+
+Licence :
+- AGPL-3.0. Examiner les obligations avant toute modification ou redistribution.
+
+======================================================================
+5. APPRENTISSAGE AUTOMATIQUE LOCAL
+======================================================================
+
+SOURCE : ONNX RUNTIME
+Dépôt : https://github.com/microsoft/onnxruntime
+Finalité :
+- Exécuter localement des modèles de machine learning.
+- Faire de la classification ou de la détection statistique avec une charge plus légère qu'un LLM.
+- Utiliser des modèles entraînés et exportés au format ONNX.
+
+Partie du code à télécharger / examiner :
+- Les bibliothèques d'exécution Windows correspondant à l'architecture cible.
+- Les API C/C++ ou .NET adaptées au langage retenu.
+- Les exemples d'inférence.
+- Les outils de profilage et de mesure des performances.
+
+Utilisation prévue dans CyberScan :
+- Détection légère d'anomalies de processus ou de comportements.
+- Classification locale rapide.
+- Modèles spécialisés appelés par le Sensor, sans bloquer la collecte d'événements.
+
+Licence :
+- Vérifier la licence du runtime, des composants additionnels et de chaque modèle utilisé.
+
+======================================================================
+
+SOURCE : OLLAMA
+Dépôt : https://github.com/ollama/ollama
+Finalité :
+- Exécuter un modèle de langage local.
+- Permettre à CyberScan AI Analyst d'expliquer et d'approfondir les alertes ambiguës.
+- Fonctionner sans envoyer les données de sécurité à un service cloud, sous réserve de la configuration locale.
+
+Partie du code à télécharger / examiner :
+- Le runtime Ollama et ses composants Windows.
+- La documentation de l'API locale.
+- Les mécanismes de gestion des modèles et de génération.
+- Les exemples d'intégration HTTP/API.
+
+Utilisation prévue dans CyberScan :
+- Un seul analyste LLM central.
+- Appel à la demande pour les enquêtes complexes, pas à chaque événement.
+- L'IA propose une analyse structurée ; elle ne commande jamais directement une action système.
+- CyberScan Guard vérifie les propositions selon une politique déterministe avant toute action.
+
+Licence :
+- Le dépôt Ollama est sous licence MIT ; les licences des modèles téléchargés doivent être vérifiées séparément.
+
+======================================================================
+6. RECONNAISSANCE FACIALE ET IDENTITÉ HUMAINE
+======================================================================
+
+SOURCE : OPENCV
+Dépôt : https://github.com/opencv/opencv
+Finalité :
+- Bibliothèque de vision par ordinateur.
+- Traitement d'images et de flux caméra.
+- Prétraitement d'images et fonctions nécessaires à un pipeline de détection faciale.
+
+Partie du code à télécharger / examiner :
+- Les modules de traitement d'images nécessaires.
+- Les API caméra et vidéo adaptées à Windows.
+- Les exemples de détection et de traitement d'images.
+- Ne compiler que les modules nécessaires au lieu d'embarquer toute la bibliothèque.
+
+Utilisation prévue dans CyberScan :
+- Accès à la caméra et préparation des images.
+- Traitement local, sans transfert cloud.
+- Ne pas enregistrer de vidéo en continu par défaut.
+
+Licence :
+- Vérifier la licence du code et des modules effectivement compilés.
+
+======================================================================
+
+SOURCE : OPENCV ZOO
+Dépôt : https://github.com/opencv/opencv_zoo
+Finalité :
+- Exemples et modèles de vision par ordinateur prêts à évaluer.
+- Contient notamment des modèles de détection et de reconnaissance faciale.
+
+Partie à télécharger / examiner :
+- Le dossier du modèle YuNet pour la détection des visages.
+- Le dossier du modèle SFace pour produire des représentations faciales et comparer des visages.
+- Les scripts d'inférence et exemples d'utilisation associés.
+- Les fichiers de licence du code et de chaque modèle.
+
+Utilisation prévue dans CyberScan :
+- YuNet : détecter la présence et la position d'un visage.
+- SFace : comparer deux représentations faciales dans un test contrôlé.
+- Évaluer la précision, la vitesse, les faux positifs et les faux négatifs sur le matériel cible.
+
+ATTENTION :
+- Détecter un visage n'identifie pas une personne.
+- Une similarité faciale ne prouve pas à elle seule que la personne est vivante ni qu'elle est autorisée.
+- Prévoir une protection anti-usurpation (liveness/anti-spoofing) évaluée séparément.
+- Une caméra ne doit pas être activée ou utilisée clandestinement. Définir information, consentement lorsque requis, finalité, accès, chiffrement et durée de conservation.
+- Pour authentifier le propriétaire et protéger les paramètres, privilégier Windows Hello plutôt que développer seul un système d'authentification biométrique.
+
+Licences à vérifier :
+- Le dépôt OpenCV Zoo indique une licence générale, mais chaque modèle peut avoir sa propre licence.
+- Vérifier les licences YuNet et SFace dans les fichiers fournis avec la version téléchargée.
+
+======================================================================
+
+SOURCE : INSIGHTFACE — À UTILISER AVEC PRUDENCE
+Dépôt : https://github.com/deepinsight/insightface
+Finalité :
+- Bibliothèque de reconnaissance faciale et outils associés.
+- Peut servir de référence technique pour comparer les approches.
+
+Partie à examiner :
+- Le code de la bibliothèque.
+- Les scripts d'inférence et d'évaluation.
+- Les licences des modèles pré-entraînés séparément du code.
+
+Utilisation prévue dans CyberScan :
+- Référence de comparaison technique uniquement tant que les droits des modèles ne sont pas clarifiés.
+
+ATTENTION LICENCE :
+- Le code et les modèles pré-entraînés ne partagent pas nécessairement les mêmes droits.
+- Certains modèles pré-entraînés publics sont réservés à la recherche non commerciale.
+- Ne pas intégrer ni redistribuer un modèle InsightFace sans autorisation commerciale explicite.
+
+======================================================================
+7. AUTHENTIFICATION WINDOWS
+======================================================================
+
+SOURCE : WINDOWS HELLO / WINDOWS BIOMETRIC FRAMEWORK
+Documentation officielle :
+https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/windows-hello-face-authentication
+https://learn.microsoft.com/en-us/windows/win32/secbiomet/biometric-service-api-portal
+
+Finalité :
+- Authentifier le propriétaire à l'aide des mécanismes sécurisés Windows.
+- Protéger l'accès aux paramètres sensibles de CyberScan.
+- Éviter de construire un système biométrique d'authentification maison.
+
+Partie à télécharger :
+- Pas de dépôt source Windows Hello à intégrer.
+- Télécharger ou consulter les SDK, en-têtes et exemples officiels Windows nécessaires.
+- Examiner les API Windows Biometric Framework et les mécanismes Windows Hello documentés.
+
+Utilisation prévue dans CyberScan :
+- Demander une authentification Windows Hello avant les opérations sensibles.
+- Prévoir un mécanisme de secours sécurisé.
+- Ne pas supposer que CyberScan peut récupérer librement les données biométriques internes de Windows Hello.
+
+======================================================================
+8. ARCHITECTURE CYBERSCAN À DÉVELOPPER
+======================================================================
+
+Ces éléments constituent le cœur propre de CyberScan. Ils ne doivent pas être remplacés par un assemblage aveugle de dépôts externes.
+
+A. CYBERSCAN SENSOR — service Windows léger
+À développer en C#/.NET :
+- Démarrage automatique comme service Windows.
+- Collecte ETW, journaux Windows, processus, fichiers, réseau et sessions.
+- Graphe de contexte reliant processus parent/enfant, compte, session, heure, privilèges et origine de lancement.
+- Déduplication et priorisation des événements.
+- Files d'attente bornées et persistance asynchrone.
+- Trois moteurs logiques partageant les mêmes événements :
+  1. Identity & Human Behavior Engine.
+  2. Activity & Context Engine.
+  3. Process & Threat Engine.
+
+B. CYBERSCAN GUARD — service de sécurité indépendant
+À développer en C#/.NET :
+- Politiques et permissions.
+- Liste fermée d'actions autorisées.
+- Vérification de chaque proposition IA.
+- Exécution contrôlée et journalisée.
+- Vérification du résultat réel après exécution.
+- Aucun succès annoncé sans preuve.
+
+C. PROFIL COMPORTEMENTAL
+À développer :
+- Profil par compte Windows.
+- Phase d'apprentissage configurable.
+- Exclusion des événements identifiés comme malveillants.
+- Possibilité de réinitialiser le profil sans supprimer les règles de sécurité ni l'historique.
+- Utilisation des habitudes clavier/souris uniquement comme indices contextuels ; ne pas enregistrer le contenu des frappes.
+
+D. HISTORIQUE ET PREUVES
+À développer :
+- Base locale d'événements et d'incidents.
+- Horodatage précis.
+- Chaînes de processus et contexte avant/après événement.
+- Journal protégé contre les modifications non autorisées.
+- Politique de rétention et accès restreint.
+
+E. CYBERSCAN AI ANALYST
+À développer autour d'Ollama :
+- Analyse approfondie uniquement pour les alertes ambiguës.
+- Résumé d'incident et explication en langage clair.
+- Proposition structurée, sans exécution directe de commandes.
+- Fonctionnement non bloquant : la protection déterministe continue si Ollama est indisponible.
+
+F. INTERFACE ET ALERTES
+À développer :
+- Interface Windows de configuration.
+- Paramètres réservés au propriétaire.
+- Comptes propriétaire, administrateur secondaire et invité avec droits distincts.
+- Historique des alertes et actions.
+- Notifications Telegram autorisées, sans exposer de données sensibles inutilement.
+
+======================================================================
+9. ORDRE DE TÉLÉCHARGEMENT CONSEILLÉ
+======================================================================
+
+PHASE 1 — PREMIER LOT À ÉVALUER
+1. YARA : https://github.com/VirusTotal/yara
+2. OpenCV Zoo : https://github.com/opencv/opencv_zoo
+3. ONNX Runtime : https://github.com/microsoft/onnxruntime
+4. Ollama : https://github.com/ollama/ollama
+5. Sigma : https://github.com/SigmaHQ/sigma
+
+PHASE 2 — COLLECTE WINDOWS ET INVENTAIRE
+6. Wazuh : https://github.com/wazuh/wazuh
+7. Kizashi : https://github.com/kizashi-labs/kizashi
+8. osquery : https://github.com/osquery/osquery
+9. Sysmon (outil officiel, pas code source open source) :
+   https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon
+
+PHASE 3 — ANALYSE ET INVESTIGATION
+10. ClamAV : https://github.com/Cisco-Talos/clamav
+11. Velociraptor : https://github.com/Velocidex/velociraptor
+
+PHASE 4 — RÉFÉRENCE FACIALE À EXAMINER AVEC PRUDENCE
+12. InsightFace : https://github.com/deepinsight/insightface
+    Ne pas utiliser les modèles pré-entraînés sans vérification des droits commerciaux.
+
+======================================================================
+10. RÈGLES D'ASSEMBLAGE
+======================================================================
+
+- Commencer par un prototype Windows mesurable.
+- Choisir un seul mécanisme principal de collecte d'événements ; éviter les collecteurs redondants.
+- Ne pas installer simultanément Wazuh, Kizashi, osquery et Velociraptor comme quatre agents permanents sans justification.
+- Garder YARA et ClamAV comme moteurs complémentaires, après audit des licences et des coûts de performance.
+- Utiliser Sigma comme catalogue de règles, avec un moteur/converteur adapté.
+- Utiliser ONNX Runtime pour le ML léger et Ollama pour l'analyse approfondie.
+- Garder le LLM hors du chemin critique.
+- Séparer Sensor et Guard.
+- Mesurer CPU, RAM, latence, volume de journaux et taux de faux positifs sur une machine Windows représentative.
+- Vérifier les licences avant toute distribution commerciale.
+- Conserver les notices de copyright et les fichiers LICENSE des composants repris.
+- Épingler les versions utilisées et documenter les modifications apportées.
+
+FIN DU DOCUMENT
