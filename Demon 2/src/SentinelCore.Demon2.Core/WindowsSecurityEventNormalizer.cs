@@ -37,7 +37,8 @@ public static class RemovableMediaEventNormalizer
     private const int MaxXmlCharacters = 32_768;
     private static readonly HashSet<string> AllowedFields = new(StringComparer.Ordinal)
     {
-        "ScanId", "DriveRoot", "Status", "Scanner", "ExitCode", "MatchingDetectionEvents", "Summary", "ErrorCode"
+        "ScanId", "DriveRoot", "Status", "Scanner", "ExitCode", "MatchingDetectionEvents", "MatchingQuarantineActions",
+        "Summary", "ErrorCode"
     };
 
     public static bool TryNormalize(SysmonRecord record, out CanonicalEvent? result, out string? rejectionReason)
@@ -86,6 +87,9 @@ public static class RemovableMediaEventNormalizer
             if (int.TryParse(data.GetValueOrDefault("MatchingDetectionEvents"), NumberStyles.None, CultureInfo.InvariantCulture, out var count)
                 && count is >= 0 and <= 10_000)
                 fields["matchingDetectionEvents"] = count.ToString(CultureInfo.InvariantCulture);
+            if (int.TryParse(data.GetValueOrDefault("MatchingQuarantineActions"), NumberStyles.None, CultureInfo.InvariantCulture, out var quarantines)
+                && quarantines is >= 0 and <= 10_000)
+                fields["matchingQuarantineActions"] = quarantines.ToString(CultureInfo.InvariantCulture);
             if (!string.IsNullOrEmpty(errorCode)) fields["errorCode"] = errorCode;
 
             var eventType = eventId switch

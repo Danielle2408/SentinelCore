@@ -8,6 +8,8 @@ namespace SentinelCore.ControlCenter;
 
 public partial class App : System.Windows.Application
 {
+    private CancellationTokenSource? _demonstrationStop;
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -65,6 +67,9 @@ public partial class App : System.Windows.Application
             var window = new MainWindow(auth, startProtectionAfterAuth);
             MainWindow = window;
             window.Show();
+            _demonstrationStop = new CancellationTokenSource();
+            var demonstration = new ControlCenterDemonstration(window, auth);
+            _ = RunDemonstrationListenerAsync(demonstration, _demonstrationStop.Token);
         }
         catch (Exception ex)
         {
@@ -72,6 +77,15 @@ public partial class App : System.Windows.Application
             MessageBox.Show("L’authentification de SentinelCore a échoué : " + ex.Message,
                 "SentinelCore — authentification", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(-1);
+        }
+    }
+
+    private static async Task RunDemonstrationListenerAsync(ControlCenterDemonstration demonstration, CancellationToken token)
+    {
+        try { await demonstration.ListenAsync(token).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.WriteLine("Canal de démonstration SentinelCore indisponible : " + ex.GetType().Name);
         }
     }
 
@@ -96,6 +110,8 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _demonstrationStop?.Cancel();
+        _demonstrationStop?.Dispose();
         ControlCenterSingleInstance.Stop();
         base.OnExit(e);
     }

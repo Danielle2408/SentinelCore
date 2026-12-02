@@ -204,7 +204,7 @@ public partial class Demon2Page : System.Windows.Controls.UserControl
 
     private static UsbRow ToUsbRow(RemovableMediaScanReport item) => new(item.StartedAtUtc.ToLocalTime().ToString("dd/MM HH:mm:ss"),
         item.DriveRoot, ScanStatus(item.Status), item.Scanner == "Microsoft Defender" ? "Microsoft Defender" : item.Scanner,
-        item.MatchingDetectionEvents?.ToString() ?? "—", item.Summary);
+        item.MatchingDetectionEvents?.ToString() ?? "—", item.MatchingQuarantineActions?.ToString() ?? "Non renseigné", item.Summary);
 
     private static string SeverityLabel(string severity) => severity.ToLowerInvariant() switch
     {
@@ -316,5 +316,5 @@ public partial class Demon2Page : System.Windows.Controls.UserControl
     private sealed record HealthRow(string Name, string Detail);
     private sealed record EventRow(string Time, string Source, string Type, string Context);
     private sealed record FindingRow(string Time, string Severity, string Rule, string Confidence, string Summary);
-    private sealed record UsbRow(string Time, string Drive, string Status, string Scanner, string Detections, string Summary);
+    private sealed record UsbRow(string Time, string Drive, string Status, string Scanner, string Detections, string Quarantines, string Summary);
 }

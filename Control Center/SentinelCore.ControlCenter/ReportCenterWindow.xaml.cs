@@ -318,6 +318,12 @@ public partial class ReportCenterWindow : Window
             var detections = report.MatchingDetectionEvents is { } count
                 ? $"{count:N0} détection(s) Defender associée(s) à ce lecteur pendant le scan."
                 : "Le journal Defender n’a pas permis de confirmer le nombre de détections.";
+            var quarantines = report.MatchingQuarantineActions switch
+            {
+                null => "Le rapport ne dispose pas d’un décompte des mises en quarantaine.",
+                0 => "Le journal Defender n’a confirmé aucune mise en quarantaine pendant la période observée.",
+                { } total => $"{total:N0} mise(s) en quarantaine confirmée(s) par le journal Microsoft Defender."
+            };
             var severity = report.SeverityCounts.Count == 0
                 ? "Aucun niveau de gravité associé."
                 : string.Join(" · ", report.SeverityCounts.OrderByDescending(item => item.Value)
@@ -326,6 +332,7 @@ public partial class ReportCenterWindow : Window
             {
                 new ActivityRow("Lecteur analysé", report.DriveRoot, report.Scanner),
                 new ActivityRow("Résultat Defender", detections, report.Status),
+                new ActivityRow("Mises en quarantaine", quarantines, report.MatchingQuarantineActions?.ToString() ?? "non renseigné"),
                 new ActivityRow("Niveaux observés", severity, report.ScannerExitCode?.ToString() ?? "code indisponible"),
                 new ActivityRow("Conclusion", report.Summary, report.ErrorCode ?? "aucune erreur signalée")
             };

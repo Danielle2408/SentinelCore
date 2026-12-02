@@ -134,7 +134,7 @@ public sealed record SourceHealthSnapshot(string SourceName, TelemetryState Stat
 public sealed record RemovableMediaScanReport(Guid ReportId, string ScanId, DateTimeOffset StartedAtUtc,
     DateTimeOffset? CompletedAtUtc, string DriveRoot, string Status, string Scanner, int? ScannerExitCode,
     int? MatchingDetectionEvents, IReadOnlyDictionary<string, int> SeverityCounts, string Summary,
-    string? ErrorCode);
+    string? ErrorCode, int? MatchingQuarantineActions = null);
 
 public interface IEventSource<T>
 {

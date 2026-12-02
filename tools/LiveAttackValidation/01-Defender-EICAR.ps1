@@ -1,63 +1,149 @@
-[CmdletBinding()]
-param()
+﻿[CmdletBinding()]
+param(
+    [switch]$NonInteractive,
+    [ValidateRange(1, 300)]
+    [int]$TimeoutSeconds = 90,
+    [guid]$RunId = [guid]::NewGuid()
+)
 
 $ErrorActionPreference = 'Stop'
-$testRoot = Join-Path $env:LOCALAPPDATA 'SentinelCore\LiveValidation'
-$runId = [guid]::NewGuid().ToString('N')
-$runDir = Join-Path $testRoot $runId
+
+function Get-EicarDefenderEvidence([string]$TestPath, [datetime]$StartedAt) {
+    $filter = @{
+        LogName = 'Microsoft-Windows-Windows Defender/Operational'
+        Id = 1116, 1117
+        StartTime = $StartedAt
+    }
+    try {
+        $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop)
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound,*') { return }
+        throw
+    }
+
+    foreach ($event in $events) {
+        $data = @{}
+        foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) {
+            $data[$field.Name] = [string]$field.'#text'
+        }
+        $resource = [string]$data['Path'] -replace '^file:_', ''
+        if (-not [string]::Equals($resource, $TestPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+
+        if ($event.Id -eq 1116 -or ($event.Id -eq 1117 -and $data['Action ID'] -eq '2' -and
+                $data['Error Code'] -match '^(0x)?0+$')) {
+            [pscustomobject]@{ EventId = $event.Id; RecordId = $event.RecordId }
+        }
+    }
+}
+
+$runDir = Join-Path (Join-Path $env:LOCALAPPDATA 'SentinelCore\LiveValidation') $RunId.ToString('N')
 $testFile = Join-Path $runDir 'eicar.com.txt'
-$summaryFile = Join-Path $runDir 'result.txt'
+$result = [pscustomobject]@{
+    RunId = $RunId
+    TestFile = $testFile
+    Status = 'UNAVAILABLE'
+    Detected = $false
+    Quarantined = $false
+    DetectionEventRecordId = $null
+    QuarantineEventRecordId = $null
+    Diagnostic = $null
+}
 
-Write-Host 'Test réel et bénin de Microsoft Defender (EICAR).' -ForegroundColor Yellow
-Write-Host 'Defender doit détecter et peut mettre en quarantaine le fichier de test.'
-Write-Host 'Aucun malware réel ne sera lancé. Démarre SentinelCore pour observer cet événement Defender.'
-if ((Read-Host 'Tape OUI pour continuer') -cne 'OUI') { Write-Host 'Annulé.'; exit 1 }
+Write-Host 'Test réel de Microsoft Defender avec le fichier inoffensif EICAR.' -ForegroundColor Yellow
+if (-not $NonInteractive -and (Read-Host 'Tape OUI pour lancer le test') -cne 'OUI') {
+    $result.Status = 'CANCELLED'
+    $result.Diagnostic = 'Test annulé.'
+    return $result
+}
 
+$scanJob = $null
+$notes = @()
 try {
-    $status = Get-MpComputerStatus -ErrorAction Stop
-    if (-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled) {
-        throw 'Microsoft Defender Antivirus ne semble pas actif; aucun fichier de test ne sera créé.'
+    $defender = Get-MpComputerStatus -ErrorAction Stop
+    if (-not $defender.AMServiceEnabled -or -not $defender.AntivirusEnabled) {
+        throw 'Microsoft Defender Antivirus est indisponible sur ce poste.'
     }
-    if (-not (Get-Command Start-MpScan -ErrorAction SilentlyContinue)) {
-        throw 'La commande Start-MpScan est indisponible sur cette édition de Windows.'
+    $log = Get-WinEvent -ListLog 'Microsoft-Windows-Windows Defender/Operational' -ErrorAction Stop
+    if (-not $log.IsEnabled) { throw 'Le journal opérationnel de Microsoft Defender est désactivé.' }
+    $null = New-Item -ItemType Directory -Path $runDir
+    $runDir = (Get-Item -LiteralPath $runDir).FullName
+    $testFile = Join-Path $runDir 'eicar.com.txt'
+    $result.TestFile = $testFile
+    $sample = 'X5O!P%@AP[4\PZX54(P^)7CC)7}' + '$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!' + '$' + 'H+H*'
+    $startedAt = Get-Date
+    try {
+        [System.IO.File]::WriteAllText($testFile, $sample, [System.Text.Encoding]::ASCII)
+    } catch {
+        # Defender peut intervenir avant la fin de l'écriture.
+        $notes += "Écriture interceptée ou refusée ($($_.Exception.GetBaseException().Message))."
     }
 
-    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
-    $eicar = 'X5O!P%@AP[4\PZX54(P^)7CC)7}' + '$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!' + '$' + 'H+H*'
-    $createdAt = Get-Date
-    [System.IO.File]::WriteAllText($testFile, $eicar, [System.Text.Encoding]::ASCII)
-    Write-Host "Fichier EICAR créé dans le dossier dédié : $runDir"
-    Write-Host 'Demande une analyse personnalisée à Microsoft Defender...'
-    Start-MpScan -ScanType CustomScan -ScanPath $runDir -ErrorAction Stop
-
-    $deadline = (Get-Date).AddSeconds(90)
-    $detected = $false
-    do {
+    if (Test-Path -LiteralPath $testFile -PathType Leaf) {
         try {
-            $events = Get-WinEvent -FilterHashtable @{
-                LogName = 'Microsoft-Windows-Windows Defender/Operational'
-                Id = 1116, 1117
-                StartTime = $createdAt.AddSeconds(-5)
-            } -MaxEvents 30 -ErrorAction Stop
-            $detected = @($events | Where-Object {
-                $_.TimeCreated -ge $createdAt.AddSeconds(-2) -and
-                ($_.Message -match '(?i)eicar' -or $_.Message.IndexOf($runDir, [StringComparison]::OrdinalIgnoreCase) -ge 0)
-            }).Count -gt 0
-        } catch { $detected = $false }
-        if (-not $detected) { Start-Sleep -Seconds 3 }
-    } while (-not $detected -and (Get-Date) -lt $deadline)
+            Write-Host "Demande d’analyse du dossier de test à Microsoft Defender."
+            $scanJob = Start-MpScan -ScanType CustomScan -ScanPath $runDir -AsJob -ErrorAction Stop
+        } catch {
+            $notes += "Analyse personnalisée indisponible ($($_.Exception.GetBaseException().Message))."
+        }
+    }
 
-    $result = if ($detected) { 'Defender a écrit un événement 1116/1117 après le début du test.' } else { 'Aucun événement Defender 1116/1117 visible dans les 90 secondes; vérifier Defender et les journaux.' }
-    Set-Content -LiteralPath $summaryFile -Value @("Début local : $($createdAt.ToString('O'))", $result) -Encoding UTF8
-    Write-Host $result
-    Write-Host 'Consulte SentinelCore > activités D2/D3 et vérifie si alerte transmise.'
-    if (Test-Path -LiteralPath $testFile) {
-        Write-Host 'Le fichier existe encore. Defender ne semble pas avoir pris le fichier en charge; ne pas ouvrir ce fichier.' -ForegroundColor Yellow
-        Write-Host "Il reste dans le dossier de test : $runDir"
+    $deadline = $startedAt.AddSeconds($TimeoutSeconds)
+    do {
+        foreach ($evidence in (Get-EicarDefenderEvidence -TestPath $testFile -StartedAt $startedAt)) {
+            if ($evidence.EventId -eq 1116 -and -not $result.Detected) {
+                $result.Detected = $true
+                $result.DetectionEventRecordId = $evidence.RecordId
+                Write-Host "Détection EICAR confirmée par Defender (1116, enregistrement $($evidence.RecordId))." -ForegroundColor Yellow
+            }
+            if ($evidence.EventId -eq 1117 -and -not $result.Quarantined) {
+                $result.Quarantined = $true
+                $result.QuarantineEventRecordId = $evidence.RecordId
+                Write-Host "Mise en quarantaine confirmée par Defender (1117, enregistrement $($evidence.RecordId))." -ForegroundColor Green
+            }
+        }
+        if ($result.Detected -and $result.Quarantined) { break }
+
+        if ($scanJob -and $scanJob.State -in 'Completed', 'Failed', 'Stopped') {
+            try { $null = Receive-Job -Job $scanJob -ErrorAction Stop }
+            catch { $notes += "Résultat de l’analyse personnalisée indisponible ($($_.Exception.GetBaseException().Message))." }
+            Remove-Job -Job $scanJob
+            $scanJob = $null
+        }
+        if ((Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+    } while ((Get-Date) -lt $deadline)
+
+    if ($result.Quarantined) {
+        $result.Status = 'QUARANTINED'
+        $result.Diagnostic = 'Defender a confirmé la mise en quarantaine du fichier de test.'
+    } elseif ($result.Detected) {
+        $result.Status = 'DETECTED_WITHOUT_CONFIRMED_QUARANTINE'
+        $result.Diagnostic = 'Defender a signalé EICAR. Son journal ne confirme aucune mise en quarantaine pour ce test.'
     } else {
-        Write-Host 'Defender a probablement mis le fichier en quarantaine.'
+        $result.Status = 'NO_DETECTION'
+        $result.Diagnostic = 'Le journal Defender ne confirme aucune détection ni quarantaine pour ce test.'
     }
 } catch {
-    Write-Error $_
-    exit 2
+    $result.Diagnostic = $_.Exception.GetBaseException().Message
+} finally {
+    if ($scanJob) { Remove-Job -Job $scanJob -Force -ErrorAction SilentlyContinue }
 }
+
+if (-not $result.Quarantined -and $notes.Count -gt 0) {
+    $result.Diagnostic = (@($result.Diagnostic) + $notes) -join ' '
+}
+if (-not $result.Quarantined) {
+    Write-Host $result.Diagnostic -ForegroundColor Yellow
+}
+if (Test-Path -LiteralPath $runDir -PathType Container) {
+    try {
+        Set-Content -LiteralPath (Join-Path $runDir 'result.txt') -Encoding UTF8 -Value @(
+            "Fichier de test : $testFile"
+            "Détection (1116) : $($result.DetectionEventRecordId)"
+            "Quarantaine (1117) : $($result.QuarantineEventRecordId)"
+            $result.Diagnostic
+        )
+    } catch {
+        Write-Warning "Le résultat Defender n’a pas pu être enregistré dans le dossier de test."
+    }
+}
+$result

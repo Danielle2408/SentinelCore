@@ -1,6 +1,6 @@
 # Essais réels et bénins pour SentinelCore
 
-Ces scripts génèrent des activités locales réellement exécutées. Ils ne déposent aucun malware, ne désactivent aucune protection, ne créent aucune persistance et ne contactent aucun serveur externe. Lancer un seul scénario à la fois, sur le poste où SentinelCore est démarré.
+Ces scénarios utilisent des fichiers de test inoffensifs et les protections Windows actives. Lance un seul scénario à la fois, sur le poste où SentinelCore est démarré.
 
 ## Ce que SentinelCore sait réellement faire
 
@@ -13,7 +13,7 @@ Ces scripts génèrent des activités locales réellement exécutées. Ils ne d�
 
 ### `01-Defender-EICAR.ps1`
 
-Crée le fichier standard EICAR dans un nouveau sous-dossier de `%LOCALAPPDATA%\SentinelCore\LiveValidation`, puis demande une analyse personnalisée à Microsoft Defender. EICAR est une chaîne de test inerte, pas un malware. Defender doit la détecter et peut la mettre en quarantaine. Le script attend un événement Defender 1116/1117 et écrit un petit résumé. Il ne lance jamais le fichier. Il demande de taper `OUI` et s’arrête si Defender est absent ou inactif. Si le fichier reste présent, ne l’ouvrez pas; Defender n’a pas confirmé sa prise en charge.
+Crée le fichier standard EICAR dans un nouveau sous-dossier de `%LOCALAPPDATA%\SentinelCore\LiveValidation`. Le script confirme séparément la détection Defender (événement 1116) et la mise en quarantaine réussie (événement 1117). En mode autonome, il demande de taper `OUI` avant le test.
 
 Attendu : événement réel Defender visible dans son journal, puis éventuellement dans D2/D3. Une alerte et une analyse Defender par SentinelCore dépendent de la configuration active.
 
@@ -36,6 +36,19 @@ Exécute une chaîne technique bénigne (téléchargement loopback + `powershell
 Pour cette sonde, Gemini utilise la variable d’environnement `SENTINELCORE_GEMINI_API_KEY`. Si elle est absente, la sonde utilise Ollama local.
 
 Attendu : observer en direct la corrélation D1+D2, le style professionnel des rapports D3 et la réaction de l’IA. Pour déclencher le verrouillage plein écran réel, D1 (profil actif + collecte), D2 et D3 doivent être démarrés depuis le Control Center et recevoir simultanément une alerte technique D2 `HIGH`/`CRITICAL` et un doute D1 élevé.
+
+### `05-Demonstration-Actions-Coordonnees.ps1`
+
+Pour une présentation, ouvre SentinelCore 10.9, authentifie-toi et active Telegram dans **Configuration** avec le bot et le chat de démonstration. Lance ensuite le script depuis le dossier `Scénarios de validation` de l’installation ou depuis ce dossier dans les sources.
+
+```powershell
+powershell.exe -NoProfile -File .\05-Demonstration-Actions-Coordonnees.ps1
+```
+
+1. Le script attend que Defender confirme la détection et la quarantaine du fichier de test EICAR.
+2. Confirme l’exercice dans le Centre de contrôle et authentifie-toi avec le mot de passe maître.
+3. L’écran de verrouillage SentinelCore s’affiche. À son ouverture, le Centre envoie au chat configuré un message marqué **DÉMONSTRATION** qui contient la référence de l’exercice.
+4. Identifie-toi sur l’écran de verrouillage. Le script affiche le résultat de chaque action.
 
 ### Dossier `Attaque-Bureau/`
 

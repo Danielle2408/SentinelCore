@@ -24,6 +24,7 @@ internal static class Demon2Checks
                 await Check("D2 desktop demo fixtures traverse detection and stay synthetic", ValidateD2DemoFixtures);
             await Check("Defender events normalize into privacy-minimized findings", NormalizeDefenderEvents);
             await Check("Removable-media scan events normalize into local audit records", NormalizeRemovableMediaEvents);
+            await Check("Removable-media quarantine requires a successful correlated Defender action", AuditRemovableMediaQuarantines);
             await Check("PowerShell 4104 events produce category-only script findings", NormalizePowerShellEvents);
             if (OperatingSystem.IsWindows()) await Check("PowerShell policy limitation appears in sensor health", PowerShellConfigurationHealth);
             await Check("PowerShell 4104 policy status is explicit and read-only", PowerShellPolicyClassification);
@@ -334,6 +335,7 @@ internal static class Demon2Checks
             ("DriveRoot", @"E:\"), ("Status", "COMPLETED_NO_DETECTION_RECORDED"),
             ("Scanner", "Microsoft Defender Antivirus"), ("ExitCode", "0"),
             ("MatchingDetectionEvents", "0"),
+            ("MatchingQuarantineActions", "0"),
             ("Summary", "Aucune détection correspondant à ce lecteur n’a été enregistrée pendant cette période."));
         True(RemovableMediaEventNormalizer.TryNormalize(new SysmonRecord(xml, null, SourceName: "RemovableMedia"),
             out var item, out var reason), "A bounded USB scan event should normalize: " + reason);
@@ -342,6 +344,8 @@ internal static class Demon2Checks
         Equal(@"E:\", item.TargetPath, "The scan report identifies only the selected drive root.");
         Equal(scanId.Replace("-", "", StringComparison.Ordinal), item.Fields?.GetValueOrDefault("correlationId"),
             "The insertion and scan lifecycle use one correlation ID.");
+        Equal("0", item.Fields?.GetValueOrDefault("matchingQuarantineActions"),
+            "An observed zero stays distinct from an unavailable quarantine count.");
         Equal(0, new DetectionEngine().Evaluate(item, [item], Now).Findings.Count,
             "A scan with no matching detection does not create a threat finding.");
 
@@ -354,6 +358,42 @@ internal static class Demon2Checks
             ("RawThreatName", "must-not-be-stored"));
         True(!RemovableMediaEventNormalizer.TryNormalize(new SysmonRecord(unapproved, null, SourceName: "RemovableMedia"),
             out _, out _), "The report parser rejects fields outside its small allowlist.");
+        return Task.CompletedTask;
+    }
+
+    private static Task AuditRemovableMediaQuarantines()
+    {
+        const string detectionId = "{1E7007D8-B3BD-4EE2-973D-2F9141F1F1C0}";
+        const string anotherDetectionId = "{1E7007D8-B3BD-4EE2-973D-2F9141F1F1C1}";
+        const string usbResource = @"file:_E:\validation\test.txt";
+        var audit = new RemovableMediaDefenderAudit(@"E:\");
+        var detection = EventXml(1116, 901, "Detection ID", detectionId, ("Path", usbResource), ("Severity Name", "Grave"));
+        audit.Record(1116, detection);
+        audit.Record(1116, detection);
+        audit.Record(1116, EventXml(1116, 902, "Detection ID", anotherDetectionId, ("Path", @"file:_C:\validation_SE:\test.txt")));
+        Equal(2, audit.DetectionCount, "Only events on the scanned drive contribute to the existing 1116 event count.");
+        Equal(2, audit.Severities.GetValueOrDefault("critique"), "Localized severity remains available.");
+        Equal(0, audit.QuarantineCount, "Event 1116 alone confirms a detection.");
+
+        audit.Record(1117, EventXml(1117, 903, "Detection ID", detectionId, ("Path", usbResource),
+            ("Action ID", "3"), ("Error Code", "0x00000000")));
+        audit.Record(1117, EventXml(1117, 904, "Detection ID", detectionId, ("Path", usbResource),
+            ("Action ID", "2"), ("Error Code", "0x80004005")));
+        audit.Record(1117, EventXml(1117, 905, "Detection ID", anotherDetectionId, ("Path", usbResource),
+            ("Action ID", "2"), ("Error Code", "0x00000000")));
+        Equal(0, audit.QuarantineCount, "Removal, errors and unrelated actions cannot confirm a quarantine.");
+
+        var action = EventXml(1117, 906, "Detection ID", detectionId, ("Path", usbResource),
+            ("Action ID", "2"), ("Error Code", "0x00000000"));
+        audit.Record(1117, action);
+        audit.Record(1117, action);
+        Equal(1, audit.QuarantineCount, "A later successful action on the same Defender detection is counted once.");
+        True(!audit.HasUnconfirmedDetection, "Duplicate 1116 events share one Defender remediation outcome.");
+
+        var legacy = JsonSerializer.Deserialize<RemovableMediaScanReport>("""
+            {"status":"COMPLETED_WITH_DETECTIONS","matchingDetectionEvents":1,"severityCounts":{}}
+            """, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Equal<int?>(null, legacy.MatchingQuarantineActions, "Older reports leave quarantine unrecorded.");
         return Task.CompletedTask;
     }
 

@@ -21,6 +21,8 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
     : IEventSource<SysmonRecord>, IEventSourceHealthProvider, IAsyncDisposable
 {
     private const int PollSeconds = 4;
+    private const int QuarantinePollCount = 15;
+    private static readonly TimeSpan QuarantinePollInterval = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ScanLimit = TimeSpan.FromHours(2);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly Channel<SysmonRecord> _events = Channel.CreateBounded<SysmonRecord>(new BoundedChannelOptions(256)
@@ -151,27 +153,25 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
             throw;
         }
         var completedAt = DateTimeOffset.UtcNow;
-        int? detections = null;
-        IReadOnlyDictionary<string, int> severityCounts = new Dictionary<string, int>();
+        var (audit, quarantines) = await AuditDefenderAsync(candidate, completedAt, token).ConfigureAwait(false);
+        var detections = audit?.DetectionCount;
+        var severityCounts = audit?.Severities ?? new Dictionary<string, int>();
         string status;
         string summary;
         string? errorCode = result.ErrorCode;
 
         if (result.ExitCode == 0)
         {
-            var audit = ReadMatchingDetectionEvents(candidate.DriveRoot, candidate.StartedAtUtc, completedAt);
-            detections = audit.Available ? audit.Count : null;
-            severityCounts = audit.Severities;
-            if (!audit.Available)
+            if (detections is null)
             {
                 status = "COMPLETED_VERDICT_UNAVAILABLE";
                 errorCode = "DEFENDER_RESULT_LOG_UNAVAILABLE";
                 summary = "Le scan Defender s’est terminé, mais son journal n’a pas permis de confirmer le verdict.";
             }
-            else if (audit.Count > 0)
+            else if (detections > 0)
             {
                 status = "COMPLETED_WITH_DETECTIONS";
-                summary = $"Defender a terminé le scan et {audit.Count} détection(s) correspondant à ce lecteur ont été enregistrée(s) pendant le scan.";
+                summary = $"Defender a terminé le scan et {detections} détection(s) correspondant à ce lecteur ont été enregistrée(s) pendant le scan.";
             }
             else
             {
@@ -191,10 +191,15 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
             };
         }
 
+        if (quarantines > 0)
+            summary += $" Le journal Defender confirme {quarantines} mise(s) en quarantaine.";
+        else if (detections > 0)
+            summary += " Le journal Defender n’a pas confirmé de mise en quarantaine pour ces détections.";
+
         var report = new RemovableMediaScanReport(Guid.NewGuid(), candidate.ScanId.ToString("N"),
             candidate.StartedAtUtc, completedAt, candidate.DriveRoot, status, "Microsoft Defender Antivirus",
-            result.ExitCode, detections, severityCounts, summary, errorCode);
-        try { await SaveReportAsync(report, token).ConfigureAwait(false); }
+            result.ExitCode, detections, severityCounts, summary, errorCode, quarantines);
+        try { await SaveReportAsync(report, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             errorCode = "REPORT_SAVE_FAILED";
@@ -204,7 +209,7 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
 
         var finishedEventId = result.ExitCode == 0 ? 3 : 4;
         await EmitAsync(CreateEvent(finishedEventId, candidate, status, "Microsoft Defender Antivirus",
-            result.ExitCode, detections, summary, errorCode), token);
+            result.ExitCode, detections, summary, errorCode, quarantines), token);
     }
 
     private static async Task<DefenderRunResult> RunDefenderScanAsync(string driveRoot, CancellationToken token)
@@ -299,51 +304,66 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
         return Version.TryParse(versionPart, out var version) ? version : null;
     }
 
-    private static DetectionAudit ReadMatchingDetectionEvents(string driveRoot, DateTimeOffset fromUtc, DateTimeOffset throughUtc)
+    private static async Task<(RemovableMediaDefenderAudit? Audit, int? Quarantines)> AuditDefenderAsync(
+        DriveCandidate candidate, DateTimeOffset completedAtUtc, CancellationToken token)
+    {
+        var audit = ReadDefenderAudit(candidate, completedAtUtc, completedAtUtc);
+        var quarantines = audit?.QuarantineCount;
+        if (audit is null) return (null, null);
+
+        try
+        {
+            // Defender can write the remediation after MpCmdRun exits.
+            for (var attempt = 0; attempt < QuarantinePollCount && audit.HasUnconfirmedDetection; attempt++)
+            {
+                await Task.Delay(QuarantinePollInterval, token).ConfigureAwait(false);
+                var refreshed = ReadDefenderAudit(candidate, completedAtUtc, DateTimeOffset.UtcNow);
+                if (refreshed is null)
+                {
+                    if (quarantines == 0) quarantines = null;
+                    continue;
+                }
+                audit = refreshed;
+                quarantines = audit.QuarantineCount;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (audit.DetectionCount > 0 && quarantines == 0) quarantines = null;
+        }
+        return (audit, quarantines);
+    }
+
+    private static RemovableMediaDefenderAudit? ReadDefenderAudit(
+        DriveCandidate candidate, DateTimeOffset completedAtUtc, DateTimeOffset throughUtc)
     {
         try
         {
-            var from = fromUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
-            var through = throughUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
-            var xpath = $"*[System[(EventID=1116) and TimeCreated[@SystemTime >= '{from}' and @SystemTime <= '{through}']]]";
+            var from = FormatEventTimestamp(candidate.StartedAtUtc);
+            var completed = FormatEventTimestamp(completedAtUtc);
+            var through = FormatEventTimestamp(throughUtc);
+            var xpath = $"*[System[((EventID=1116 and TimeCreated[@SystemTime <= '{completed}']) or EventID=1117)"
+                + $" and TimeCreated[@SystemTime >= '{from}' and @SystemTime <= '{through}']]]";
             using var reader = new EventLogReader(new EventLogQuery(WindowsDefenderEventSource.ChannelName, PathType.LogName, xpath));
-            var count = 0;
-            var severities = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            for (var read = 0; read < 1000 && reader.ReadEvent() is { } record; read++)
+            var audit = new RemovableMediaDefenderAudit(candidate.DriveRoot);
+            for (var read = 0; read < 1000; read++)
             {
-                using (record)
-                {
-                    var xml = XDocument.Parse(record.ToXml());
-                    XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
-                    var fields = xml.Descendants(ns + "Data").Where(x => x.Attribute("Name") is not null)
-                        .ToDictionary(x => (string)x.Attribute("Name")!, x => x.Value, StringComparer.OrdinalIgnoreCase);
-                    var hasMatchingPath = fields.Where(x => x.Key.Contains("path", StringComparison.OrdinalIgnoreCase)
-                            || x.Key.Contains("resource", StringComparison.OrdinalIgnoreCase))
-                        .Any(x => x.Value.Contains(driveRoot, StringComparison.OrdinalIgnoreCase));
-                    if (!hasMatchingPath) continue;
-                    count++;
-                    var severity = fields.Where(x => x.Key.Contains("severity", StringComparison.OrdinalIgnoreCase))
-                        .Select(x => NormalizeSeverity(x.Value)).FirstOrDefault() ?? "inconnue";
-                    severities[severity] = severities.GetValueOrDefault(severity) + 1;
-                }
+                using var record = reader.ReadEvent();
+                if (record is null) return audit;
+                audit.Record(record.Id, record.ToXml());
             }
-            return new(true, count, severities);
+            using var excess = reader.ReadEvent();
+            return excess is null ? audit : null;
         }
         catch (Exception ex) when (ex is EventLogException or UnauthorizedAccessException or System.Security.SecurityException
             or XmlException or ArgumentException or InvalidOperationException)
         {
-            return new(false, 0, new Dictionary<string, int>());
+            return null;
         }
     }
 
-    private static string NormalizeSeverity(string value)
-    {
-        if (value.Contains("severe", StringComparison.OrdinalIgnoreCase) || value.Contains("critical", StringComparison.OrdinalIgnoreCase)) return "critique";
-        if (value.Contains("high", StringComparison.OrdinalIgnoreCase)) return "élevée";
-        if (value.Contains("moderate", StringComparison.OrdinalIgnoreCase) || value.Contains("medium", StringComparison.OrdinalIgnoreCase)) return "moyenne";
-        if (value.Contains("low", StringComparison.OrdinalIgnoreCase)) return "faible";
-        return "inconnue";
-    }
+    private static string FormatEventTimestamp(DateTimeOffset timestamp)
+        => timestamp.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
     private static string SafeDriveFingerprint(DriveInfo drive)
     {
@@ -390,7 +410,7 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
     }
 
     private static SysmonRecord CreateEvent(int eventId, DriveCandidate candidate, string status, string scanner,
-        int? exitCode, int? detections, string summary, string? errorCode)
+        int? exitCode, int? detections, string summary, string? errorCode, int? quarantines = null)
     {
         XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
         var fields = new (string Name, string Value)[]
@@ -398,6 +418,7 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
             ("ScanId", candidate.ScanId.ToString("D")), ("DriveRoot", candidate.DriveRoot), ("Status", status),
             ("Scanner", scanner), ("ExitCode", exitCode?.ToString(CultureInfo.InvariantCulture) ?? ""),
             ("MatchingDetectionEvents", detections?.ToString(CultureInfo.InvariantCulture) ?? ""),
+            ("MatchingQuarantineActions", quarantines?.ToString(CultureInfo.InvariantCulture) ?? ""),
             ("Summary", summary), ("ErrorCode", errorCode ?? "")
         };
         var xml = new XDocument(new XElement(ns + "Event",
@@ -426,5 +447,4 @@ internal sealed class RemovableMediaProtectionSource(string reportDirectory)
 
     private sealed record DriveCandidate(string DriveRoot, Guid ScanId, DateTimeOffset StartedAtUtc);
     private sealed record DefenderRunResult(int? ExitCode, string? ErrorCode);
-    private sealed record DetectionAudit(bool Available, int Count, IReadOnlyDictionary<string, int> Severities);
 }

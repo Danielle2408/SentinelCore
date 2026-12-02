@@ -30,7 +30,7 @@ internal sealed class IdentityLockScreenForm : Form
     public bool Unlocked => _unlocked;
 
     public IdentityLockScreenForm(AuthStore auth, string dataRoot, LearningSettings settings, DateTimeOffset deadline,
-        CancellationToken cancellationToken, Action? onFailedAttempt = null)
+        CancellationToken cancellationToken, Action? onFailedAttempt = null, bool isDemonstration = false)
     {
         _auth = auth;
         _dataRoot = dataRoot;
@@ -49,7 +49,7 @@ internal sealed class IdentityLockScreenForm : Form
         Bounds = primary;
         BackColor = Color.FromArgb(11, 17, 32);
 
-        BuildUi();
+        BuildUi(isDemonstration);
         _tickTimer.Tick += (_, _) => UpdateCountdownAndBounds();
         _cancelRegistration = cancellationToken.Register(() =>
         {
@@ -59,7 +59,7 @@ internal sealed class IdentityLockScreenForm : Form
         });
     }
 
-    private void BuildUi()
+    private void BuildUi(bool isDemonstration)
     {
         var card = new TableLayoutPanel
         {
@@ -72,7 +72,8 @@ internal sealed class IdentityLockScreenForm : Form
 
         var badge = new Label
         {
-            Text = "ALERTE IDENTITÉ SENTINELCORE — POSTE VERROUILLÉ",
+            Text = isDemonstration ? "DÉMONSTRATION SENTINELCORE — POSTE VERROUILLÉ"
+                : "ALERTE IDENTITÉ SENTINELCORE — POSTE VERROUILLÉ",
             AutoSize = true,
             ForeColor = Color.FromArgb(248, 113, 113),
             Font = new Font("Segoe UI", 13F, FontStyle.Bold),
@@ -80,8 +81,9 @@ internal sealed class IdentityLockScreenForm : Form
         };
         var details = new Label
         {
-            Text = "Un écart critique d'identité ou comportemental coïncide avec une alerte technique.\n"
-                 + "Confirme ton identité avec le mot de passe maître ou par reconnaissance faciale locale.",
+            Text = (isDemonstration ? "Ce verrouillage fait partie de la démonstration des réponses de SentinelCore.\n"
+                : "Un écart critique d'identité ou comportemental coïncide avec une alerte technique.\n")
+                + "Confirme ton identité avec le mot de passe maître ou par reconnaissance faciale locale.",
             AutoSize = true,
             MaximumSize = new Size(460, 0),
             ForeColor = Color.FromArgb(226, 232, 240),

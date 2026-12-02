@@ -65,7 +65,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $scenarioSource 'LISEZ-MOI.md'))) {
 & robocopy $scenarioSource $scenarioDestination /E /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "Échec de copie des scénarios de validation (robocopy $LASTEXITCODE)." }
 foreach ($scenarioFile in @('01-Defender-EICAR.ps1', '02-Local-Download-Execution.ps1',
-    '03-Phishing-Link-Exercise.ps1', '04-AI-Reaction-And-Identity-Doubt-Test.ps1', 'LocalHttpServer.ps1', 'LISEZ-MOI.md')) {
+    '03-Phishing-Link-Exercise.ps1', '04-AI-Reaction-And-Identity-Doubt-Test.ps1',
+    '05-Demonstration-Actions-Coordonnees.ps1', 'LocalHttpServer.ps1', 'LISEZ-MOI.md')) {
     if (-not (Test-Path -LiteralPath (Join-Path $scenarioDestination $scenarioFile))) {
         throw "Fichier de scénario absent du paquet : $scenarioFile"
     }
