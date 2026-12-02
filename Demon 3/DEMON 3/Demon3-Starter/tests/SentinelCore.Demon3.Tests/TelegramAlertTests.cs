@@ -61,14 +61,16 @@ public sealed class TelegramAlertTests
             var path = Path.Combine(folder, "outbox.json");
             var store = new TelegramAlertOutboxStore(path);
             var reportId = Guid.NewGuid();
-            Assert.True(store.TryEnqueue(reportId, "telegram-outbox-case"));
+            Assert.True(store.TryEnqueue(reportId, "telegram-outbox-case", "similar-incident-hash"));
             Assert.False(store.TryEnqueue(Guid.NewGuid(), "telegram-outbox-case"));
+            Assert.False(store.TryEnqueue(Guid.NewGuid(), "different-correlation", "similar-incident-hash"));
             var nextAttempt = DateTimeOffset.UtcNow.AddMinutes(1);
             Assert.True(store.ScheduleRetry(reportId, 2, nextAttempt));
 
             var restarted = new TelegramAlertOutboxStore(path);
             var restored = Assert.Single(restarted.ReadAll());
             Assert.Equal(reportId, restored.ReportId);
+            Assert.Equal("similar-incident-hash", restored.DedupeKey);
             Assert.Equal(2, restored.Attempts);
             Assert.Equal(nextAttempt, restored.NextAttemptAtUtc);
             Assert.True(restarted.MarkDelivered(reportId));
@@ -76,6 +78,29 @@ public sealed class TelegramAlertTests
             Assert.False(restarted.TryEnqueue(Guid.NewGuid(), "telegram-outbox-case"));
         }
         finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void SimilarD2ProcessAlertsShareATelegramCooldownAcrossCorrelations()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var facts = new[] { "suspectProcesses=pwsh.exe,WmiPrvSE.exe", "launchedAtUtc=2026-12-02T06:19:30Z" };
+        var first = new RiskReport(Guid.NewGuid(), now, CreateDecision("telegram-case-a", RiskLevel.HIGH),
+            [new DecisionEvidence("ThreatMonitor", "THREAT_FINDING", "HIGH", 0.94, "script_child", [], now, AiFacts: facts)],
+            new DecisionComparison("FIRST", null, null, "test"));
+        var repeated = first with
+        {
+            ReportId = Guid.NewGuid(),
+            Decision = CreateDecision("telegram-case-b", RiskLevel.HIGH),
+            CreatedAtUtc = now.AddSeconds(2)
+        };
+        using var http = new HttpClient();
+        var notifier = new TelegramReportNotifier(new RiskReportStore(Path.GetTempPath()),
+            new TelegramAlertSettingsStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))),
+            new TelegramBotApiClient(http), outbox: new TelegramAlertOutboxStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+
+        Assert.True(notifier.QueueIfImportant(first));
+        Assert.False(notifier.QueueIfImportant(repeated));
     }
 
     [Fact]
@@ -167,6 +192,61 @@ public sealed class TelegramAlertTests
             new TelegramAlertSettingsStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))),
             new TelegramBotApiClient(http), outbox: new TelegramAlertOutboxStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
         Assert.Equal(expected, notifier.QueueIfImportant(report));
+    }
+
+    [Fact]
+    public void SyntheticHighRiskReportNeverQueuesTelegramDelivery()
+    {
+        var report = new RiskReport(Guid.NewGuid(), DateTimeOffset.UtcNow,
+            CreateDecision("telegram-synthetic", RiskLevel.CRITICAL),
+            [new DecisionEvidence("ThreatMonitor", "THREAT_FINDING", "critical", 1, "SIMULATION",
+                ["fixture-evidence"], DateTimeOffset.UtcNow, IsSynthetic: true)],
+            new DecisionComparison("FIRST", null, null, "simulation"));
+        using var http = new HttpClient();
+        var notifier = new TelegramReportNotifier(new RiskReportStore(Path.GetTempPath()),
+            new TelegramAlertSettingsStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))),
+            new TelegramBotApiClient(http), outbox: new TelegramAlertOutboxStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))));
+
+        Assert.False(notifier.QueueIfImportant(report));
+    }
+
+    [Fact]
+    public async Task NotifierQueuesIdentityLockReportsAndDeliversUrgentSecurityAlerts()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "SentinelCore-TelegramUrgent-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            var settingsStore = new TelegramAlertSettingsStore(Path.Combine(folder, "telegram.dpapi"));
+            Assert.True(settingsStore.Save(new TelegramAlertSettings(true, ChatId, Token)));
+
+            var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handler = new CallbackHandler(async (request, token) =>
+            {
+                var body = await request.Content!.ReadAsStringAsync(token);
+                received.TrySetResult(body);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("""{"ok":true,"result":{}}""") };
+            });
+            using var http = new HttpClient(handler);
+            var notifier = new TelegramReportNotifier(new RiskReportStore(folder), settingsStore,
+                new TelegramBotApiClient(http), outbox: new TelegramAlertOutboxStore(Path.Combine(folder, "outbox.json")));
+
+            var lockDecision = CreateDecision("telegram-lock", RiskLevel.ELEVATED) with { ReasonCodes = ["IDENTITY_LOCK_TRIGGERED"] };
+            var lockReport = new RiskReport(Guid.NewGuid(), DateTimeOffset.UtcNow, lockDecision, [],
+                new DecisionComparison("FIRST", null, null, "test"));
+            Assert.True(notifier.QueueIfImportant(lockReport));
+
+            Assert.True(notifier.QueueSecurityAlert("SENTINELCORE — VERROUILLAGE TEST"));
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var worker = notifier.RunAsync(stop.Token);
+            var body = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains("VERROUILLAGE TEST", body, StringComparison.Ordinal);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
     }
 
     private static RiskDecision CreateDecision(string correlation, RiskLevel risk)

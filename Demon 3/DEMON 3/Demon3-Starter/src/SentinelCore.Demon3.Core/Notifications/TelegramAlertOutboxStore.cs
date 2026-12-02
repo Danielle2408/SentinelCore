@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace SentinelCore.Demon3.Core.Notifications;
 
 public sealed record TelegramAlertOutboxEntry(Guid ReportId, string CorrelationId,
-    DateTimeOffset QueuedAtUtc, int Attempts, DateTimeOffset NextAttemptAtUtc, bool Delivered);
+    DateTimeOffset QueuedAtUtc, int Attempts, DateTimeOffset NextAttemptAtUtc, bool Delivered,
+    string? DedupeKey = null);
 
 /// <summary>Small local retry ledger; it stores report identifiers only, never the token or report contents.</summary>
 public sealed class TelegramAlertOutboxStore(string? filePath = null)
@@ -11,6 +12,7 @@ public sealed class TelegramAlertOutboxStore(string? filePath = null)
     private const int MaximumEntries = 256;
     private static readonly TimeSpan PendingRetention = TimeSpan.FromDays(7);
     private static readonly TimeSpan DeliveredRetention = TimeSpan.FromDays(1);
+    private static readonly TimeSpan SimilarIncidentWindow = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly object _gate = new();
     private readonly string _filePath = filePath ?? Path.Combine(
@@ -27,16 +29,19 @@ public sealed class TelegramAlertOutboxStore(string? filePath = null)
         }
     }
 
-    public bool TryEnqueue(Guid reportId, string correlationId)
+    public bool TryEnqueue(Guid reportId, string correlationId, string? dedupeKey = null)
     {
-        if (reportId == Guid.Empty || string.IsNullOrWhiteSpace(correlationId) || correlationId.Length > 128) return false;
+        if (reportId == Guid.Empty || string.IsNullOrWhiteSpace(correlationId) || correlationId.Length > 128
+            || dedupeKey is { Length: > 128 }) return false;
         lock (_gate)
         {
             var entries = ReadUnsafe().Where(IsRetained).ToList();
-            if (entries.Any(x => x.CorrelationId.Equals(correlationId, StringComparison.Ordinal))) return false;
-            if (entries.Count >= MaximumEntries) return false;
             var now = DateTimeOffset.UtcNow;
-            entries.Add(new(reportId, correlationId, now, 0, now, false));
+            if (entries.Any(x => x.CorrelationId.Equals(correlationId, StringComparison.Ordinal)
+                || dedupeKey is not null && x.DedupeKey?.Equals(dedupeKey, StringComparison.Ordinal) == true
+                    && now - x.QueuedAtUtc <= SimilarIncidentWindow)) return false;
+            if (entries.Count >= MaximumEntries) return false;
+            entries.Add(new(reportId, correlationId, now, 0, now, false, dedupeKey));
             WriteUnsafe(entries);
             return true;
         }

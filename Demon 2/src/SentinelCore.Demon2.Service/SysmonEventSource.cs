@@ -56,8 +56,13 @@ public sealed class SysmonEventSource(string? bookmarkXml = null) : IEventSource
     public EventSourceHealth GetHealth()
     {
         var watching = _watcher?.Enabled == true;
-        var state = TelemetryHealthMonitor.ClassifySourceState(watching, _error);
-        return new(state, Interlocked.Read(ref _dropped), _error, _lastEventUtc, Volatile.Read(ref _queueDepth), _startedAtUtc);
+        var error = _error;
+        if (!watching && string.IsNullOrWhiteSpace(error))
+            error = _startedAtUtc is null
+                ? "Le collecteur Sysmon n’a pas encore démarré."
+                : "Le watcher Sysmon est inactif; vérifier que le compte D2 peut lire le journal Windows Sysmon.";
+        var state = TelemetryHealthMonitor.ClassifySourceState(watching, error);
+        return new(state, Interlocked.Read(ref _dropped), error, _lastEventUtc, Volatile.Read(ref _queueDepth), _startedAtUtc);
     }
 
     private async Task WatchLoopAsync(CancellationToken ct)

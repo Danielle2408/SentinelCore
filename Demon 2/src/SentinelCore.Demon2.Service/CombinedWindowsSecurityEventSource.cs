@@ -27,6 +27,18 @@ public sealed class CombinedWindowsSecurityEventSource : IEventSource<SysmonReco
 
     public string Name => "WindowsSecurity";
 
+    public ValueTask InjectSyntheticAsync(IReadOnlyList<SysmonRecord> records, CancellationToken cancellationToken)
+    {
+        foreach (var record in records)
+        {
+            if (record.SourceName != "Sysmon" || record.BookmarkXml is not null || record.SourceError is not null)
+                throw new ArgumentException("Only generated, cursor-free Sysmon fixture records can be injected.", nameof(records));
+            if (!_records.Writer.TryWrite(record))
+                throw new InvalidOperationException("The event collector queue is full or closed.");
+        }
+        return ValueTask.CompletedTask;
+    }
+
     public async IAsyncEnumerable<SysmonRecord> ReadAllAsync(
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -89,6 +101,15 @@ public sealed class CombinedWindowsSecurityEventSource : IEventSource<SysmonReco
             lastEvent == default ? null : lastEvent,
             known.Sum(x => x.QueueDepth), startedAt == default ? null : startedAt);
     }
+
+    public IReadOnlyList<SourceHealthSnapshot> GetSourceHealthSnapshot()
+        => _sources.Select(source =>
+        {
+            var health = (source as IEventSourceHealthProvider)?.GetHealth()
+                ?? new EventSourceHealth(TelemetryState.Unavailable, 0, "Source ne publie pas son état.", null);
+            return new SourceHealthSnapshot(source.Name, health.State, health.DroppedCount, health.Error,
+                health.LastEventUtc, health.QueueDepth, health.StartedAtUtc);
+        }).ToArray();
 
     public void CommitCursor(string cursor) => CommitCursor("Sysmon", cursor);
 

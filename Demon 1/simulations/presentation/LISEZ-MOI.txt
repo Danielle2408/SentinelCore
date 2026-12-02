@@ -1,0 +1,33 @@
+SENTINELCORE — DÉMONSTRATIONS D1
+
+Objectif
+Ces deux scénarios montrent l’observation réelle de D1 dans la session Windows, sa classification et la publication vers D3. Ils ne déposent pas de malware, ne démarrent pas de commande suspecte et n’enregistrent pas de texte dans la base D1.
+
+Préparation commune
+1. Ouvrir SentinelCore et démarrer la protection.
+2. Dans l’écran D1, démarrer la collecte après l’authentification demandée. L’état D1 doit afficher « actif » et le Centre doit confirmer la connexion au canal D3.
+3. Ne pas démarrer D1 deux fois. Le Centre réutilise le collecteur déjà lancé.
+4. Laisser le Centre ouvert sur « Activités D2 / D3 » ou ouvrir les rapports avant de lancer le scénario.
+5. Les scripts sont des démonstrations de l’application : leurs événements sont visibles par D1, puis relayés par le broker D1 à D3. Ils ne représentent pas une preuve de détection antivirus en conditions réelles.
+
+Scénario 1 — entrées clavier injectées par logiciel
+Fichier : Demon 1\simulations\presentation\Demo-D1-Entrees-Injectees.ps1
+Le script ouvre Notepad et saisit un court texte de test avec l’API d’entrée Windows. D1 voit le drapeau d’entrée injectée, crée un signal SYNTHETIC_INPUT_DETECTED et exclut cette fenêtre de l’apprentissage. Le broker envoie BEHAVIOR_DEVIATION à D3. D3 doit archiver un rapport de corrélation comportementale; l’application ne doit pas exécuter de réponse destructive.
+Le script échoue explicitement si la collecte D1 est arrêtée, si Notepad n’a pas le premier plan ou si le signal n’apparaît pas dans l’état D1 dans le délai prévu.
+
+Scénario 2 — frappe humaine à cadence anormale
+Fichier : Demon 1\simulations\presentation\Demo-D1-Rafale-Frappe.ps1
+Le script n’injecte aucune touche. Il ouvre Notepad et affiche une consigne; après fermeture, taper physiquement la lettre x aussi vite que possible pendant trois secondes. Si le seuil est atteint, D1 doit afficher TYPING_BURST_ULTRA_FAST, calculer l’écart et signaler D3. La fenêtre est marquée comme incertaine et ne doit pas contaminer le profil propriétaire.
+Le résultat dépend de la cadence physique réellement atteinte et des limites de l’ordinateur. Aucun mot de passe, texte personnel ou commande ne doit être saisi.
+
+Chemin d’état D1 consulté par les scénarios
+%LOCALAPPDATA%\SentinelCore\Demon1Learning\status.json
+Le fichier expose des statistiques et motifs, pas le texte saisi. Dans le Centre, lire la page Activités D2 / D3 puis ouvrir Rapports pour vérifier l’horodatage et la corrélation.
+
+Exécution depuis PowerShell
+Depuis le dossier du projet, lancer chaque scénario séparément :
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Demon 1\simulations\presentation\Demo-D1-Entrees-Injectees.ps1"
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Demon 1\simulations\presentation\Demo-D1-Rafale-Frappe.ps1"
+
+Nettoyage
+Fermer les fenêtres Notepad sans enregistrer. Les scripts ne sauvegardent pas le texte de test.

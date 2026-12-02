@@ -8,7 +8,7 @@ namespace SentinelCore.Demon1.Learning;
 public enum LearningState { NO_PROFILE, CALIBRATING, PROVISIONAL, READY, FROZEN }
 public enum OwnerVerification { NONE, OWNER_CONFIRMED, WINDOWS_HELLO, VISUAL_MATCH }
 public enum InputOrigin { HUMAN_LIKELY, PHYSICAL_DEVICE, INJECTED, UNKNOWN }
-public enum ThreatContext { CLEAR, SUSPICIOUS }
+public enum ThreatContext { CLEAR, UNCONFIRMED, SUSPICIOUS }
 public enum SampleDisposition { ACCEPTED, QUARANTINED, REJECTED }
 
 public sealed record LearningWindow(
@@ -277,7 +277,8 @@ public sealed class LearningModeService(ILearningProfileRepository repository)
     {
         if (window.OwnerVerification is OwnerVerification.NONE) return "Propriétaire non confirmé; observation mise en quarantaine.";
         if (window.InputOrigin is not (InputOrigin.HUMAN_LIKELY or InputOrigin.PHYSICAL_DEVICE)) return "Provenance des entrées non admissible; observation mise en quarantaine.";
-        if (window.ThreatContext is not ThreatContext.CLEAR) return "Signal de menace présent; observation mise en quarantaine.";
+        if (window.ThreatContext is ThreatContext.UNCONFIRMED) return "Contexte non confirmé; observation mise en quarantaine sans modifier le profil.";
+        if (window.ThreatContext is ThreatContext.SUSPICIOUS) return "Signal de menace confirmé; observation mise en quarantaine.";
         if (!double.IsFinite(window.Quality) || window.Quality < MinimumQuality) return "Qualité du capteur inférieure à 0,80; observation mise en quarantaine.";
         return null;
     }

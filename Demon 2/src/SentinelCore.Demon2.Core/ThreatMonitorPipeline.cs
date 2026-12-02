@@ -10,11 +10,16 @@ public sealed class ThreatMonitorPipeline(
     TimeProvider? timeProvider = null)
 {
     private TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
+    private readonly SemaphoreSlim _outboxWakeup = new(0, 1);
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
         if (store is SqliteEventStore sqlite) await sqlite.InitializeAsync(cancellationToken);
         await store.PruneExpiredAsync(Clock.GetUtcNow(), cancellationToken);
+        var correlationWindow = TimeSpan.FromMinutes(10);
+        var correlator = new TemporalCorrelator(store, correlationWindow);
+        var recentBuffer = new List<CanonicalEvent>(
+            await store.LoadRecentEventsAsync(Clock.GetUtcNow().Subtract(correlationWindow), 4096, cancellationToken));
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = lifetime.Token;
         var sourceOutages = new SourceOutageEpisodes();
@@ -79,7 +84,12 @@ public sealed class ThreatMonitorPipeline(
                     CommitCursor(raw.SourceName, item.SourceCursor);
                 }
                 if (!isNew) continue;
-                var recent = await new TemporalCorrelator(store).GetRelatedEventsAsync(item, token);
+                recentBuffer.Add(item);
+                var referenceTime = item.TimestampUtc > Clock.GetUtcNow() ? item.TimestampUtc : Clock.GetUtcNow();
+                var cutoff = referenceTime.Subtract(correlationWindow);
+                recentBuffer.RemoveAll(e => e.TimestampUtc < cutoff);
+                if (recentBuffer.Count > 4096) recentBuffer.RemoveRange(0, recentBuffer.Count - 4096);
+                var recent = correlator.GetRelatedEvents(item, recentBuffer);
                 var result = detection.Evaluate(item, recent, Clock.GetUtcNow());
                 foreach (var finding in result.Findings)
                 {
@@ -93,7 +103,9 @@ public sealed class ThreatMonitorPipeline(
                     }
                     if (await store.SaveFindingAsync(finding, token))
                     {
-                        var message = InterDaemonEnvelopeFactory.ForFinding(finding, Clock.GetUtcNow());
+                        var synthetic = evidenceEvents.Count > 0
+                            && evidenceEvents.All(x => x.Fields?.GetValueOrDefault("synthetic") == "true");
+                        var message = InterDaemonEnvelopeFactory.ForFinding(finding, Clock.GetUtcNow(), synthetic);
                         if (!InterDaemonEnvelopeValidator.EvidenceRefsResolve(message, evidenceIds, out var evidenceError))
                         {
                             Console.Error.WriteLine($"Finding {finding.FindingId} not queued: {evidenceError}");
@@ -127,18 +139,23 @@ public sealed class ThreatMonitorPipeline(
     {
         var guardAvailable = false;
         var failureReported = false;
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        var lastExpiryCheck = DateTimeOffset.MinValue;
         while (true)
         {
             var now = Clock.GetUtcNow();
-            var expired = await store.ExpireMessagesAsync(now, ct);
-            foreach (var message in expired.Where(x => x.MessageType == "THREAT_FINDING"))
+            if (now - lastExpiryCheck >= TimeSpan.FromSeconds(2))
             {
-                var gap = new TelemetryGap(Guid.NewGuid().ToString("N"), "GuardDelivery", now,
-                    $"Le Guard n’a pas acquitté le message de type {message.MessageType} avant son expiration.", 0, ["guard_ack"]);
-                await PublishGapAsync(gap, now.AddHours(24), ct);
+                lastExpiryCheck = now;
+                var expired = await store.ExpireMessagesAsync(now, ct);
+                foreach (var message in expired.Where(x => x.MessageType == "THREAT_FINDING"))
+                {
+                    var gap = new TelemetryGap(Guid.NewGuid().ToString("N"), "GuardDelivery", now,
+                        $"Le Guard n’a pas acquitté le message de type {message.MessageType} avant son expiration.", 0, ["guard_ack"]);
+                    await PublishGapAsync(gap, now.AddHours(24), ct);
+                }
             }
             var pending = await store.LoadPendingMessagesAsync(now, 32, ct);
+            var hadFailure = false;
             foreach (var message in pending)
             {
                 try
@@ -147,20 +164,24 @@ public sealed class ThreatMonitorPipeline(
                     await store.MarkMessageDeliveredAsync(message.MessageId, ct);
                     if (!guardAvailable)
                         Console.WriteLine($"GUARD_DELIVERY_OK | ACK reçu pour le message {message.MessageId}.");
+                    else if (message.MessageType == "HEARTBEAT")
+                        Console.WriteLine($"GUARD_HEARTBEAT_ACK | Battement D2 acquitté par D3 à {Clock.GetUtcNow():O}.");
                     guardAvailable = true;
                     failureReported = false;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
+                    hadFailure = true;
                     if (guardAvailable || !failureReported)
                         Console.Error.WriteLine($"GUARD_DELIVERY_FAILED | messageId={message.MessageId} | {ex.GetType().Name}: {ex.Message}");
                     guardAvailable = false;
                     failureReported = true;
-                    await store.ScheduleMessageRetryAsync(message.MessageId, ex.GetType().Name, Clock.GetUtcNow().AddMilliseconds(250), ct);
+                    await store.ScheduleMessageRetryAsync(message.MessageId, ex.GetType().Name, Clock.GetUtcNow().AddMilliseconds(500), ct);
                 }
             }
-            await timer.WaitForNextTickAsync(ct);
+            var waitTime = hadFailure ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(2);
+            await _outboxWakeup.WaitAsync(waitTime, ct);
         }
     }
 
@@ -237,7 +258,11 @@ public sealed class ThreatMonitorPipeline(
     private async ValueTask EnqueueAsync(InterDaemonEnvelope message, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (!await store.EnqueueMessageAsync(message, ct))
+        if (await store.EnqueueMessageAsync(message, ct))
+        {
+            if (_outboxWakeup.CurrentCount == 0) _outboxWakeup.Release();
+        }
+        else
             Console.Error.WriteLine($"Bounded durable outbox is full; message {message.MessageId} was not queued.");
     }
 

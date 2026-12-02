@@ -18,12 +18,13 @@ internal sealed class StartupAuthDialog : Form
         Text = "Authentification — SentinelCore"; StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
         AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        _face.Enabled = settings.VisualVerificationEnabled;
+        var hasProfiles = HasEnrolledVisualProfiles();
+        _face.Enabled = settings.VisualVerificationEnabled && hasProfiles;
         _face.Click += async (_, _) => await VerifyFaceAsync();
         _password.Click += (_, _) => VerifyPassword();
-        _status.Text = settings.VisualVerificationEnabled
+        _status.Text = settings.VisualVerificationEnabled && hasProfiles
             ? "Choisis une méthode pour ouvrir SentinelCore. La vérification faciale capture quelques secondes de vidéo et traite les images localement."
-            : "La reconnaissance faciale n’est pas encore configurée. Ouvre avec le mot de passe maître, puis enrôle le visage dans l’application.";
+            : "La reconnaissance faciale n’est pas encore activée ou aucun visage n’est enrôlé. Ouvre avec le mot de passe maître.";
         var panel = new TableLayoutPanel { AutoSize = true, Padding = new Padding(20), ColumnCount = 1, RowCount = 4 };
         panel.Controls.Add(new Label { Text = "Comment veux-tu ouvrir l’application ?", AutoSize = true, Font = new Font("Segoe UI", 11, FontStyle.Bold) });
         panel.Controls.Add(_face); panel.Controls.Add(_password); panel.Controls.Add(_status);
@@ -40,7 +41,6 @@ internal sealed class StartupAuthDialog : Form
             if (!verifier.HasEnrolledProfiles)
             {
                 _status.Text = "Aucun visage n’est enrôlé. Ouvre avec le mot de passe maître et configure le profil.";
-                ReportFailedAttempt();
                 return;
             }
             _status.Text = "Vérification en cours : regarde la caméra. Le contrôle peut prendre jusqu’à 60 secondes.";
@@ -53,10 +53,21 @@ internal sealed class StartupAuthDialog : Form
                 DialogResult = DialogResult.OK; Close(); return;
             }
             _status.Text = $"Visage non validé : {result.ReasonCode}. Tu peux réessayer ou utiliser le mot de passe maître.";
-            ReportFailedAttempt();
+            if (result.Match == VisualMatch.NO_MATCH || result.Liveness == LivenessResult.SPOOF_SUSPECTED)
+                ReportFailedAttempt();
         }
-        catch (Exception ex) { _status.Text = "Vérification faciale impossible : " + ex.Message + " Tu peux utiliser le mot de passe maître."; ReportFailedAttempt(); }
-        finally { verifier?.Dispose(); if (!IsDisposed) _face.Enabled = _password.Enabled = true; }
+        catch (Exception ex) { _status.Text = "Vérification faciale indisponible : " + ex.Message + " Utilise le mot de passe maître."; }
+        finally { verifier?.Dispose(); if (!IsDisposed) { _face.Enabled = _settings.VisualVerificationEnabled && HasEnrolledVisualProfiles(); _password.Enabled = true; } }
+    }
+
+    private bool HasEnrolledVisualProfiles()
+    {
+        try
+        {
+            using var verifier = CreateVerifier();
+            return verifier.HasEnrolledProfiles;
+        }
+        catch { return false; }
     }
 
     private VisualVerificationService CreateVerifier()

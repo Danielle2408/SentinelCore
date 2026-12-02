@@ -31,6 +31,12 @@ public sealed class DetectionEngine(TimeSpan? correlationWindow = null, TimeSpan
         AddIf(current.EventType == ThreatEventType.DEFENDER_PROTECTION_DISABLED, "defender_protection_disabled",
             "Microsoft Defender a signalé la désactivation d’une protection; vérifier si ce changement était attendu.",
             ["protection_feature", "disabled"]);
+        AddIf(current.EventType == ThreatEventType.DEFENDER_NETWORK_PROTECTION_AUDIT, "defender_web_protection_audit",
+            "Microsoft Defender Network Protection a journalisé une adresse web à examiner en mode audit; l’événement ne signifie pas que l’accès a été bloqué.",
+            ["web_threat_category", "domain", "network_protection_mode"]);
+        AddIf(current.EventType == ThreatEventType.DEFENDER_NETWORK_PROTECTION_BLOCKED, "defender_web_protection_blocked",
+            "Microsoft Defender Network Protection a bloqué une connexion web ou réseau; D3 doit examiner le contexte associé.",
+            ["web_threat_category", "domain", "network_protection_mode"]);
         AddIf(IsPowerShellScriptRisk(current), "powershell_script_indicators",
             "Un bloc PowerShell contient des catégories d’indicateurs sensibles; cet événement ne prouve pas à lui seul que le code a été exécuté ni qu’une action a réussi.",
             ["script_indicators", "execution_not_established"]);
@@ -68,6 +74,10 @@ public sealed class DetectionEngine(TimeSpan? correlationWindow = null, TimeSpan
             if (!matched) return;
             var rule = DetectionRuleCatalog.All.Single(x => x.RuleId == ruleId);
             var evidenceEvents = SelectEvidence(ruleId, timeline);
+            // A directly reported native event can be outside the correlation window (for example,
+            // after a clock jump). Keep that event as the finding's evidence instead of indexing
+            // an empty timeline or silently losing the direct alert.
+            if (evidenceEvents.Length == 0) evidenceEvents = [current];
             var evidence = evidenceEvents.Select(x => x.EventId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             var key = ruleId + ":" + string.Join(',', evidence);
             if (_emitted.ContainsKey(key)) return;
@@ -82,10 +92,20 @@ public sealed class DetectionEngine(TimeSpan? correlationWindow = null, TimeSpan
                     "persistence_change" => evidenceEvents.Any(x => x.EventType == ThreatEventType.PERSISTENCE_CHANGE) ? "observed" : "described in synthetic telemetry",
                     "severity_category" => evidenceEvents.Select(x => x.Fields?.GetValueOrDefault("defenderSeverity")).FirstOrDefault(x => x is not null) ?? "unknown",
                     "protection_feature" => evidenceEvents.Select(x => x.Fields?.GetValueOrDefault("protectionFeature")).FirstOrDefault(x => x is not null) ?? "unknown",
+                    "web_threat_category" => evidenceEvents.Select(x => x.Fields?.GetValueOrDefault("webThreatCategory")).FirstOrDefault(x => x is not null) ?? "unknown",
+                    "domain" => evidenceEvents.Select(x => x.Fields?.GetValueOrDefault("webDomain")).FirstOrDefault(x => x is not null) ?? "not_available",
+                    "network_protection_mode" => evidenceEvents.Select(x => x.Fields?.GetValueOrDefault("networkProtectionMode")).FirstOrDefault(x => x is not null) ?? "unknown",
                     "script_indicators" => evidenceEvents.Where(x => x.Source == "PowerShell")
                         .Select(x => x.Fields?.GetValueOrDefault("scriptIndicators")).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? "none",
                     _ => "observed"
-                })).ToArray();
+                })).ToList();
+            var suspectProcesses = ExtractProcessNames(evidenceEvents, parent: false);
+            var parentProcesses = ExtractProcessNames(evidenceEvents, parent: true);
+            facts.Add(new DetectionFact("launched_at_utc", first.ToUniversalTime().ToString("O")));
+            if (suspectProcesses.Length > 0)
+                facts.Add(new DetectionFact("suspect_processes", string.Join(',', suspectProcesses)));
+            if (parentProcesses.Length > 0)
+                facts.Add(new DetectionFact("parent_processes", string.Join(',', parentProcesses)));
             var severity = rule.Severity;
             if (ruleId == "defender_malware_detection")
                 severity = current.Fields?.GetValueOrDefault("defenderSeverity") switch
@@ -95,10 +115,33 @@ public sealed class DetectionEngine(TimeSpan? correlationWindow = null, TimeSpan
                     "low" => ThreatSeverity.low,
                     _ => ThreatSeverity.high
                 };
+            if (ruleId == "defender_web_protection_audit") severity = ThreatSeverity.medium;
+            if (ruleId == "defender_web_protection_blocked") severity = ThreatSeverity.high;
             var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
             findings.Add(new(id, CorrelationKey(current), ruleId, rule.RuleVersion, severity, rule.Confidence, first, last,
-                summary, facts, evidence, gaps.SelectMany(x => x.MissingFields).Distinct(StringComparer.Ordinal).ToArray(), nowUtc.Add(_lifetime)));
+                summary, facts.ToArray(), evidence, gaps.SelectMany(x => x.MissingFields).Distinct(StringComparer.Ordinal).ToArray(), nowUtc.Add(_lifetime)));
         }
+    }
+
+    private static string[] ExtractProcessNames(IReadOnlyList<CanonicalEvent> events, bool parent)
+    {
+        var names = new List<string>(4);
+        foreach (var item in events)
+        {
+            var raw = parent
+                ? item.Fields?.GetValueOrDefault("parentProcessName") ?? item.Fields?.GetValueOrDefault("parentImage")
+                : item.ImagePath ?? item.Fields?.GetValueOrDefault("processName") ?? item.Fields?.GetValueOrDefault("targetProcess");
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var leaf = raw.Replace('\\', '/').Split('/').LastOrDefault()?.Trim();
+            if (string.IsNullOrWhiteSpace(leaf) || leaf.Length > 48 || leaf is "." or "..") continue;
+            if (!leaf.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-')) continue;
+            if (!names.Contains(leaf, StringComparer.OrdinalIgnoreCase))
+            {
+                names.Add(leaf);
+                if (names.Count >= 4) break;
+            }
+        }
+        return names.ToArray();
     }
 
     private static CanonicalEvent[] SelectEvidence(string ruleId, CanonicalEvent[] timeline)
@@ -112,6 +155,8 @@ public sealed class DetectionEngine(TimeSpan? correlationWindow = null, TimeSpan
         {
             "defender_malware_detection" => new[] { ThreatEventType.DEFENDER_MALWARE_DETECTED },
             "defender_protection_disabled" => new[] { ThreatEventType.DEFENDER_PROTECTION_DISABLED },
+            "defender_web_protection_audit" => new[] { ThreatEventType.DEFENDER_NETWORK_PROTECTION_AUDIT },
+            "defender_web_protection_blocked" => new[] { ThreatEventType.DEFENDER_NETWORK_PROTECTION_BLOCKED },
             "download_chain" => new[] { ThreatEventType.DOWNLOAD_OBSERVED, ThreatEventType.PROCESS_STARTED, ThreatEventType.SCRIPT_ACTIVITY, ThreatEventType.NETWORK_CONNECTION, ThreatEventType.PERSISTENCE_CHANGE },
             "script_child" => new[] { ThreatEventType.PROCESS_STARTED, ThreatEventType.SCRIPT_ACTIVITY, ThreatEventType.FILE_CREATED_OR_CHANGED, ThreatEventType.NETWORK_CONNECTION, ThreatEventType.PERSISTENCE_CHANGE },
             "drop_then_persistence" => new[] { ThreatEventType.PROCESS_STARTED, ThreatEventType.SCRIPT_ACTIVITY, ThreatEventType.PERSISTENCE_CHANGE },
@@ -123,7 +168,7 @@ public sealed class DetectionEngine(TimeSpan? correlationWindow = null, TimeSpan
             _ => []
         };
         var selected = types.Length == 0 ? timeline : timeline.Where(x => types.Contains(x.EventType)).ToArray();
-        return selected.Length == 0 ? [timeline[^1]] : selected;
+        return selected.Length == 0 && timeline.Length > 0 ? [timeline[^1]] : selected;
     }
 
     private static bool IsDownloadExecutionChain(CanonicalEvent[] events, string text) =>

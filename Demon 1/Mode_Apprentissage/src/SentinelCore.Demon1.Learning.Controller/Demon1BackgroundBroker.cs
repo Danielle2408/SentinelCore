@@ -250,6 +250,7 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
     private readonly AuthStore _auth = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly VisualEvidenceReader _evidenceReader;
+    private readonly CachedContextActivityStore _contextCache;
     private InterDaemonPipeClient? _client;
     private bool _connectionFailed;
     private DateTimeOffset _lastContextPublished;
@@ -264,6 +265,7 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
         _shell = shell;
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _evidenceReader = new VisualEvidenceReader(Path.Combine(dataRoot, "visual"));
+        _contextCache = new CachedContextActivityStore(Path.Combine(dataRoot, "learning.db"), LearningSettings.Load(dataRoot).ContextRetentionDays);
     }
 
     public async Task RunAsync()
@@ -340,14 +342,15 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
     {
         var settings = LearningSettings.Load(_dataRoot);
         var profileId = IsConfiguredProfile(requestedProfileId, settings.ProfileCount)
-            ? requestedProfileId! : _launchProfile;
+            ? requestedProfileId!
+            : IsConfiguredProfile(settings.ActiveProfileId, settings.ProfileCount)
+                ? settings.ActiveProfileId : _launchProfile;
         UserContextPayload? context = null;
         if (IsConfiguredProfile(profileId, settings.ProfileCount))
         {
             try
             {
-                using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), settings.ContextRetentionDays);
-                var observations = repository.ReadRecentContextActivity(_sid, profileId, 20000);
+                var observations = _contextCache.GetRecent(_sid, profileId);
                 context = BehaviorProfileValidator.ToUserContextPayload(observations, Process.GetCurrentProcess().SessionId.ToString());
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -417,6 +420,15 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
                 completion.TrySetResult(false);
                 return;
             }
+            if (actionId == "IDENTITY_LOCK_SCREEN")
+            {
+                using var lockForm = new IdentityLockScreenForm(_auth, _dataRoot, LearningSettings.Load(_dataRoot), deadline, cancellationToken);
+                dialog = lockForm;
+                var accepted = lockForm.ShowDialog() == DialogResult.OK && lockForm.Unlocked
+                    && !cancellationToken.IsCancellationRequested && DateTimeOffset.UtcNow <= deadline;
+                completion.TrySetResult(accepted);
+                return;
+            }
             using var prompt = new MasterPasswordDialog(isSetup: false, purpose: actionId)
             { Text = "Autorisation du propriétaire — SentinelCore" };
             dialog = prompt;
@@ -468,9 +480,9 @@ internal sealed class Demon1BackgroundBrokerHost : IDisposable
             {
                 var profileId = current.TryGetProperty("ProfileId", out var profileValue) ? profileValue.GetString() : null;
                 if (!IsConfiguredProfile(profileId, LearningSettings.Load(_dataRoot).ProfileCount)) return;
-                using var repository = new SqliteLearningProfileRepository(Path.Combine(_dataRoot, "learning.db"), LearningSettings.Load(_dataRoot).ContextRetentionDays);
+                var latestObservation = JsonSerializer.Deserialize<ContextActivityObservation>(current.GetRawText());
                 var payload = BehaviorProfileValidator.ToUserContextPayload(
-                    repository.ReadRecentContextActivity(_sid, profileId!, 20000), Process.GetCurrentProcess().SessionId.ToString());
+                    _contextCache.GetRecent(_sid, profileId!, latestObservation), Process.GetCurrentProcess().SessionId.ToString());
                 if (payload is not null)
                 {
                     await client.SendAsync("USER_CONTEXT", Guid.NewGuid().ToString("D"), payload, DateTimeOffset.UtcNow.AddSeconds(30), _shutdown.Token).ConfigureAwait(true);

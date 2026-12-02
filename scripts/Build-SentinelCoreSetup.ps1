@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +27,15 @@ function Reset-SafeDirectory([string]$path) {
     New-Item -ItemType Directory -Force -Path $fullPath | Out-Null
 }
 
+function Set-ProcessArguments([System.Diagnostics.ProcessStartInfo]$startInfo, [string[]]$arguments) {
+    $quoted = foreach ($argument in $arguments) { '"' + $argument.Replace('"', '\"') + '"' }
+    $startInfo.Arguments = [string]::Join(' ', [string[]]$quoted)
+}
+
 if (-not (Test-Path -LiteralPath $setupDefinition)) { throw "Définition Inno Setup absente : $setupDefinition" }
+$versionLine = Select-String -LiteralPath $setupDefinition -Pattern '^#define SetupVersion "([0-9]+(?:\.[0-9]+)+)"$'
+if (-not $versionLine) { throw 'Version absente de la définition Inno Setup.' }
+$setupVersion = $versionLine.Matches[0].Groups[1].Value
 if (-not (Test-Path -LiteralPath $innoCompiler)) { throw "ISCC.exe absent : installe Inno Setup 6.7.4 depuis https://jrsoftware.org/inno-setup/downloads" }
 if (-not (Test-Path -LiteralPath (Join-Path $workspaceRoot 'Control Center\Assets\SentinelCore.ico'))) { throw 'Icône SentinelCore.ico absente.' }
 
@@ -43,9 +51,24 @@ foreach ($name in @('Control Center', 'Demon 1', 'Demon 2', 'Demon 3')) {
         ForEach-Object { $_.FullName })
     $copyArguments = @('/E')
     if ($excludedDirectories.Count -gt 0) { $copyArguments += @('/XD') + $excludedDirectories }
-    $copyArguments += @('/XF', '*.zip', '*.pdf', '*.docx', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
+    $copyArguments += @('/XF', '*.zip', '*.pdf', '*.docx', '*.log',
+        'dernier_essai_camera.json', 'historique_essais_camera.jsonl', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
     & robocopy $source $destination @copyArguments | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Échec de copie des sources $name (robocopy $LASTEXITCODE)." }
+}
+
+$scenarioSource = Join-Path $workspaceRoot 'tools\LiveAttackValidation'
+$scenarioDestination = Join-Path $payloadRoot 'Scénarios de validation'
+if (-not (Test-Path -LiteralPath (Join-Path $scenarioSource 'LISEZ-MOI.md'))) {
+    throw "Guide des scénarios absent : $scenarioSource"
+}
+& robocopy $scenarioSource $scenarioDestination /E /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "Échec de copie des scénarios de validation (robocopy $LASTEXITCODE)." }
+foreach ($scenarioFile in @('01-Defender-EICAR.ps1', '02-Local-Download-Execution.ps1',
+    '03-Phishing-Link-Exercise.ps1', '04-AI-Reaction-And-Identity-Doubt-Test.ps1', 'LocalHttpServer.ps1', 'LISEZ-MOI.md')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $scenarioDestination $scenarioFile))) {
+        throw "Fichier de scénario absent du paquet : $scenarioFile"
+    }
 }
 
 $sourceModels = Join-Path $env:LOCALAPPDATA 'SentinelCore\Demon1Learning\models'
@@ -76,7 +99,7 @@ $publishTargets = @(
     ),
     @(
         (Join-Path $workspaceRoot 'Demon 3\DEMON 3\Demon3-Starter\src\SentinelCore.Demon3.Cli\SentinelCore.Demon3.Cli.csproj'),
-        (Join-Path $payloadRoot 'Demon 3\DEMON 3\Demon3-Starter\src\SentinelCore.Demon3.Cli\bin\Release\net10.0')
+        (Join-Path $payloadRoot 'Demon 3\DEMON 3\Demon3-Starter\src\SentinelCore.Demon3.Cli\bin\Release\net10.0-windows10.0.19041.0')
     ),
     @(
         (Join-Path $workspaceRoot 'Control Center\SentinelCore.ControlCenter\SentinelCore.ControlCenter.csproj'),
@@ -99,7 +122,7 @@ $expectedExecutables = @(
     (Join-Path $payloadRoot 'Control Center\SentinelCore.ControlCenter\bin\Release\net10.0-windows10.0.19041.0\SentinelCore.ControlCenter.exe'),
     (Join-Path $payloadRoot 'Demon 1\Mode_Apprentissage\src\SentinelCore.Demon1.Learning.Controller\bin\Release\net10.0-windows10.0.19041.0\SentinelCore.Demon1.Learning.Controller.exe'),
     (Join-Path $payloadRoot 'Demon 2\src\SentinelCore.Demon2.Service\bin\Release\net10.0\SentinelCore.Demon2.Service.exe'),
-    (Join-Path $payloadRoot 'Demon 3\DEMON 3\Demon3-Starter\src\SentinelCore.Demon3.Cli\bin\Release\net10.0\SentinelCore.Demon3.Cli.exe')
+    (Join-Path $payloadRoot 'Demon 3\DEMON 3\Demon3-Starter\src\SentinelCore.Demon3.Cli\bin\Release\net10.0-windows10.0.19041.0\SentinelCore.Demon3.Cli.exe')
 )
 foreach ($path in $expectedExecutables) {
     if (-not (Test-Path -LiteralPath $path)) { throw "Exécutable requis absent du paquet : $path" }
@@ -109,14 +132,14 @@ $compilerInfo = [System.Diagnostics.ProcessStartInfo]::new()
 $compilerInfo.FileName = $innoCompiler
 $compilerInfo.UseShellExecute = $false
 $compilerInfo.WorkingDirectory = $workspaceRoot
-foreach ($argument in @(
+Set-ProcessArguments $compilerInfo @(
     '/Q',
     "/DSourceRoot=$workspaceRoot",
     "/DPayloadDir=$payloadRoot",
     "/DModelsDir=$modelsRoot",
     "/DOutputDir=$outputRoot",
     $setupDefinition
-)) { [void]$compilerInfo.ArgumentList.Add($argument) }
+)
 
 $compiler = [System.Diagnostics.Process]::new()
 $compiler.StartInfo = $compilerInfo
@@ -124,7 +147,7 @@ if (-not $compiler.Start()) { throw "Inno Setup Compiler n'a pas démarré." }
 $compiler.WaitForExit()
 if ($compiler.ExitCode -ne 0) { throw "Compilation de l’installateur échouée (code $($compiler.ExitCode))." }
 
-$setupPath = Join-Path $outputRoot 'SentinelCore-Setup-1.0.0.exe'
+$setupPath = Join-Path $outputRoot "SentinelCore-Setup-$setupVersion.exe"
 if (-not (Test-Path -LiteralPath $setupPath)) { throw "ISCC n'a pas produit l'installateur attendu." }
 Write-Host "Installateur créé : $setupPath"
 Write-Host 'Paquet x64 autonome; installation par utilisateur; authentification conservée; modèles faciaux copiés après vérification SHA-256.'

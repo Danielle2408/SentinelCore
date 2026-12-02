@@ -6,7 +6,10 @@ public enum ThreatEventType
 {
     PROCESS_STARTED, SCRIPT_ACTIVITY, FILE_CREATED_OR_CHANGED, DOWNLOAD_OBSERVED,
     NETWORK_CONNECTION, DOMAIN_QUERY, DOMAIN_REPUTATION, IMAGE_LOAD, PROCESS_ACCESS, PERSISTENCE_CHANGE,
-    DEFENDER_MALWARE_DETECTED, DEFENDER_ACTION_TAKEN, DEFENDER_PROTECTION_DISABLED, TELEMETRY_GAP
+    DEFENDER_MALWARE_DETECTED, DEFENDER_ACTION_TAKEN, DEFENDER_PROTECTION_DISABLED, TELEMETRY_GAP,
+    REMOVABLE_MEDIA_CONNECTED, REMOVABLE_MEDIA_SCAN_STARTED, REMOVABLE_MEDIA_SCAN_COMPLETED,
+    REMOVABLE_MEDIA_SCAN_FAILED,
+    DEFENDER_NETWORK_PROTECTION_AUDIT, DEFENDER_NETWORK_PROTECTION_BLOCKED
 }
 
 public enum InterDaemonMessageType { HELLO, HEARTBEAT, THREAT_FINDING, TELEMETRY_GAP, SESSION_CONTEXT_REQUEST, SESSION_CONTEXT_RESPONSE, CONTEXT_RESPONSE }
@@ -124,6 +127,14 @@ public sealed record DetectionResult(IReadOnlyList<ThreatFinding> Findings, IRea
 
 public sealed record SysmonRecord(string Xml, string? BookmarkXml, string? SourceError = null, string SourceName = "Sysmon");
 public sealed record EventSourceHealth(TelemetryState State, long DroppedCount, string? Error, DateTimeOffset? LastEventUtc, int QueueDepth = 0, DateTimeOffset? StartedAtUtc = null);
+public sealed record SourceHealthSnapshot(string SourceName, TelemetryState State, long DroppedCount,
+    string? Error, DateTimeOffset? LastEventUtc, int QueueDepth, DateTimeOffset? StartedAtUtc);
+
+/// <summary>Privacy-minimized local report for one Defender scan of a removable volume.</summary>
+public sealed record RemovableMediaScanReport(Guid ReportId, string ScanId, DateTimeOffset StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc, string DriveRoot, string Status, string Scanner, int? ScannerExitCode,
+    int? MatchingDetectionEvents, IReadOnlyDictionary<string, int> SeverityCounts, string Summary,
+    string? ErrorCode);
 
 public interface IEventSource<T>
 {

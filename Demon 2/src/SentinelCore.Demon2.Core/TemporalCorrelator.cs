@@ -20,53 +20,69 @@ public sealed class TemporalCorrelator
     {
         ArgumentNullException.ThrowIfNull(current);
         var lowerBound = current.TimestampUtc.Subtract(_window);
+        var candidates = await _store.LoadRecentEventsAsync(lowerBound, _maxBufferedEvents, cancellationToken);
+        return GetRelatedEvents(current, candidates);
+    }
+
+    public IReadOnlyList<CanonicalEvent> GetRelatedEvents(CanonicalEvent current, IReadOnlyCollection<CanonicalEvent> bufferedCandidates)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(bufferedCandidates);
+        var lowerBound = current.TimestampUtc.Subtract(_window);
         var upperBound = current.TimestampUtc.Add(_window);
-        var candidates = (await _store.LoadRecentEventsAsync(lowerBound, _maxBufferedEvents, cancellationToken))
+        var currentIdentity = EventIdentity(current);
+        var candidates = bufferedCandidates
             .Where(x => x.TimestampUtc >= lowerBound && x.TimestampUtc <= upperBound)
             .DistinctBy(EventIdentity)
+            .Select(x => new IndexedCandidate(EventIdentity(x), x, ProcessKeys(x), PathKeys(x), DomainKeys(x)))
             .ToArray();
 
         var related = new Dictionary<string, CanonicalEvent>(StringComparer.Ordinal)
         {
-            [EventIdentity(current)] = current
+            [currentIdentity] = current
         };
         var processKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pathKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var domainKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        AddIdentities(current);
+        processKeys.UnionWith(ProcessKeys(current));
+        pathKeys.UnionWith(PathKeys(current));
+        domainKeys.UnionWith(DomainKeys(current));
+
+        var remaining = new List<IndexedCandidate>(candidates.Length);
+        foreach (var candidate in candidates)
+            if (!string.Equals(candidate.Identity, currentIdentity, StringComparison.Ordinal))
+                remaining.Add(candidate);
 
         var changed = true;
-        while (changed)
+        while (changed && remaining.Count > 0)
         {
             changed = false;
-            foreach (var candidate in candidates)
+            for (var i = remaining.Count - 1; i >= 0; i--)
             {
-                var identity = EventIdentity(candidate);
-                if (related.ContainsKey(identity) || !JoinsKnown(candidate)) continue;
-                related[identity] = candidate;
-                AddIdentities(candidate);
+                var candidate = remaining[i];
+                if (!candidate.Process.Overlaps(processKeys)
+                    && !candidate.Paths.Overlaps(pathKeys)
+                    && !candidate.Domains.Overlaps(domainKeys))
+                    continue;
+                related[candidate.Identity] = candidate.Event;
+                processKeys.UnionWith(candidate.Process);
+                pathKeys.UnionWith(candidate.Paths);
+                domainKeys.UnionWith(candidate.Domains);
+                remaining.RemoveAt(i);
                 changed = true;
             }
         }
 
         return related.Values.OrderBy(x => x.TimestampUtc).ThenBy(x => x.Source, StringComparer.Ordinal)
             .ThenBy(x => x.SourceEventId, StringComparer.Ordinal).ToArray();
-
-        bool JoinsKnown(CanonicalEvent item)
-        {
-            var itemProcess = ProcessKeys(item);
-            if (itemProcess.Overlaps(processKeys)) return true;
-            if (PathKeys(item).Overlaps(pathKeys)) return true;
-            return DomainKeys(item).Overlaps(domainKeys);
-        }
-
-        void AddIdentities(CanonicalEvent item)
-        {
-            processKeys.UnionWith(ProcessKeys(item));
-            pathKeys.UnionWith(PathKeys(item));
-            domainKeys.UnionWith(DomainKeys(item));
-        }
     }
+
+    private sealed record IndexedCandidate(
+        string Identity,
+        CanonicalEvent Event,
+        HashSet<string> Process,
+        HashSet<string> Paths,
+        HashSet<string> Domains);
 
     private static HashSet<string> ProcessKeys(CanonicalEvent item)
     {

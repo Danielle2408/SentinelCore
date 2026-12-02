@@ -26,7 +26,21 @@ public sealed class NamedPipeInterDaemonBus : IRequestReceivingInterDaemonBus, I
     private bool _welcomed;
     private bool _disposed;
 
-    public NamedPipeInterDaemonBus(string pipeName = "SentinelCore.Guard") => _pipeName = pipeName;
+    public DateTimeOffset? LastAcknowledgedAtUtc { get; private set; }
+    public DateTimeOffset? LastDeliveryFailureAtUtc { get; private set; }
+    public string? LastDeliveryError { get; private set; }
+    public bool IsConnected => _welcomed && _pipe?.IsConnected == true;
+
+    public NamedPipeInterDaemonBus(string pipeName = "SentinelCore.Guard")
+    {
+        var isolatedPipeName = Environment.GetEnvironmentVariable("SENTINELCORE_TEST_GUARD_PIPE_NAME");
+        if (pipeName == "SentinelCore.Guard" && !string.IsNullOrWhiteSpace(isolatedPipeName))
+            pipeName = isolatedPipeName;
+        if (string.IsNullOrWhiteSpace(pipeName) || pipeName.Length > 128
+            || pipeName.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-' or '_')))
+            throw new ArgumentException("Nom de pipe Guard invalide.", nameof(pipeName));
+        _pipeName = pipeName;
+    }
 
     public IAsyncEnumerable<InterDaemonEnvelope> ReadRequestsAsync(CancellationToken cancellationToken = default)
         => _requests.Reader.ReadAllAsync(cancellationToken);
@@ -56,11 +70,15 @@ public sealed class NamedPipeInterDaemonBus : IRequestReceivingInterDaemonBus, I
                     await WriteFrameAsync(_pipe!, message, timeout.Token);
                     var ack = await completion.Task.WaitAsync(timeout.Token);
                     ValidateAck(ack, message);
+                    LastAcknowledgedAtUtc = DateTimeOffset.UtcNow;
+                    LastDeliveryError = null;
                 }
                 finally { _pendingAcks.TryRemove(message.MessageId, out _); }
             }
-            catch
+            catch (Exception ex)
             {
+                LastDeliveryFailureAtUtc = DateTimeOffset.UtcNow;
+                LastDeliveryError = ex.GetType().Name;
                 await ResetSessionAsync();
                 throw;
             }

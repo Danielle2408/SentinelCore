@@ -73,18 +73,22 @@ internal sealed class Demon1BackgroundRequestProcessor(
                     var challengeId = ReadString(payload, "challengeId");
                     var actionId = ReadString(payload, "actionId");
                     var deadline = ReadDate(payload, "deadlineUtc");
+                    var maxLifetimeMinutes = actionId == "IDENTITY_LOCK_SCREEN" ? 15 : 2;
                     var valid = challengeId is { Length: > 0 and <= 96 }
-                        && actionId == "RUN_DEFENDER_SCAN"
+                        && actionId is "RUN_DEFENDER_SCAN" or "IDENTITY_LOCK_SCREEN"
                         && deadline > DateTimeOffset.UtcNow
-                        && deadline <= DateTimeOffset.UtcNow.AddMinutes(2);
+                        && deadline <= DateTimeOffset.UtcNow.AddMinutes(maxLifetimeMinutes);
                     var approved = valid && await requestOwnerApproval(challengeId!, actionId!, deadline, cancellationToken).ConfigureAwait(false);
+                    var successReason = actionId == "IDENTITY_LOCK_SCREEN"
+                        ? "IDENTITY_LOCK_OWNER_CONFIRMED"
+                        : "OWNER_MASTER_PASSWORD_CONFIRMED";
                     var payloadResult = new
                     {
                         challengeId = challengeId ?? "invalid-challenge",
                         actionId = actionId ?? "UNKNOWN",
                         approved,
                         verifiedAtUtc = approved ? DateTimeOffset.UtcNow : (DateTimeOffset?)null,
-                        reasonCode = approved ? "OWNER_MASTER_PASSWORD_CONFIRMED"
+                        reasonCode = approved ? successReason
                             : valid ? "OWNER_DENIED_OR_AUTHENTICATION_FAILED" : "MASTER_AUTH_REQUEST_INVALID_OR_EXPIRED"
                     };
                     await send("MASTER_AUTH_RESULT", message.CorrelationId, payloadResult, ReplyExpiry()).ConfigureAwait(false);

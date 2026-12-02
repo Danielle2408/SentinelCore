@@ -14,7 +14,7 @@
       <Setter Property="CanUserAddRows" Value="False" />
       <Setter Property="IsReadOnly" Value="True" />
       <Setter Property="AutoGenerateColumns" Value="False" />
-      <Setter Property="RowHeight" Value="40" />
+      <Setter Property="MinRowHeight" Value="56" />
       <Setter Property="AlternationCount" Value="2" />
     </Style>
     <Style TargetType="DataGridColumnHeader">
@@ -23,6 +23,11 @@
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="Padding" Value="12,9" />
       <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style x:Key="WrappedActivityCell" TargetType="TextBlock">
+      <Setter Property="TextWrapping" Value="Wrap" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Margin" Value="2,4" />
     </Style>
   </UserControl.Resources>
 
@@ -33,6 +38,8 @@
       <RowDefinition Height="Auto" />
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
 
     <DockPanel Grid.Row="0" Margin="0,0,0,18">
@@ -41,8 +48,12 @@
         <TextBlock Text="Événements D2 et décisions D3" FontSize="22" FontWeight="SemiBold" Margin="0,4,0,0" />
         <TextBlock Text="Historique local lu depuis les bases de données des démons." FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0" />
       </StackPanel>
-      <Button x:Name="RefreshButton" DockPanel.Dock="Right" Content="Actualiser" Style="{StaticResource SecondaryButton}"
-              Padding="15,9" VerticalAlignment="Center" Click="Refresh_Click" />
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+        <Button x:Name="SimulationButton" Content="Lancer une simulation bénigne" Style="{StaticResource PrimaryButton}"
+                Padding="15,9" Margin="0,0,8,0" Click="RunSimulation_Click" />
+        <Button x:Name="RefreshButton" Content="Actualiser" Style="{StaticResource SecondaryButton}"
+                Padding="15,9" Click="Refresh_Click" />
+      </StackPanel>
     </DockPanel>
 
     <UniformGrid x:Name="ActivityStatsGrid" Grid.Row="1" Columns="3" Margin="0,0,0,16">
@@ -87,28 +98,48 @@
         <DockPanel Margin="18,16,18,12">
           <StackPanel DockPanel.Dock="Left">
             <TextBlock Text="CHRONOLOGIE LOCALE" FontSize="10" Foreground="{StaticResource MutedBrush}" FontWeight="Bold" />
-            <TextBlock Text="Signaux D2 et décisions D3, du plus récent au plus ancien" FontSize="14" FontWeight="SemiBold" Margin="0,3,0,0" />
+        <TextBlock Text="Signaux D2 et décisions D3, du plus récent au plus ancien" FontSize="14" FontWeight="SemiBold" Margin="0,3,0,0" />
           </StackPanel>
           <TextBlock x:Name="ActivityStatus" DockPanel.Dock="Right" Text="En attente de lecture" FontSize="10"
                      Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
         </DockPanel>
         <DataGrid x:Name="ActivityGrid" Grid.Row="1" ItemsSource="{Binding ActivityRows}" AlternationCount="2"
+                  SelectionChanged="ActivityGrid_SelectionChanged"
                   ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto">
           <DataGrid.Columns>
-            <DataGridTextColumn Header="HEURE LOCALE" Binding="{Binding Time}" Width="145" />
-            <DataGridTextColumn Header="DÉMON" Binding="{Binding Daemon}" Width="82" />
-            <DataGridTextColumn Header="TYPE" Binding="{Binding Kind}" Width="190" />
-            <DataGridTextColumn Header="NIVEAU" Binding="{Binding Severity}" Width="105" />
-            <DataGridTextColumn Header="DÉTAIL" Binding="{Binding Summary}" Width="*" />
-            <DataGridTextColumn Header="CORRÉLATION" Binding="{Binding CorrelationId}" Width="210" />
+            <DataGridTextColumn Header="HEURE LOCALE" Binding="{Binding Time}" Width="145" ElementStyle="{StaticResource WrappedActivityCell}" />
+            <DataGridTextColumn Header="DÉMON" Binding="{Binding Daemon}" Width="82" ElementStyle="{StaticResource WrappedActivityCell}" />
+            <DataGridTextColumn Header="TYPE" Binding="{Binding Kind}" Width="190" ElementStyle="{StaticResource WrappedActivityCell}" />
+            <DataGridTextColumn Header="NIVEAU" Binding="{Binding Severity}" Width="105" ElementStyle="{StaticResource WrappedActivityCell}" />
+            <DataGridTextColumn Header="CE QUI S’EST PASSÉ" Binding="{Binding Summary}" Width="*">
+              <DataGridTextColumn.ElementStyle>
+                <Style TargetType="TextBlock" BasedOn="{StaticResource WrappedActivityCell}">
+                  <Setter Property="ToolTip" Value="{Binding Details}" />
+                </Style>
+              </DataGridTextColumn.ElementStyle>
+            </DataGridTextColumn>
+            <DataGridTextColumn Header="DOSSIER" Binding="{Binding CorrelationDisplay}" Width="100" />
           </DataGrid.Columns>
         </DataGrid>
-        <TextBlock x:Name="EmptyState" Grid.Row="2" Text="Aucune activité locale enregistrée pour le moment."
-                   FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="18,11,18,15" />
+        <Border Grid.Row="2" Background="#0C1321" CornerRadius="8" Margin="12,10,12,12" Padding="12">
+          <StackPanel>
+            <TextBlock Text="DÉTAILS DE L’ÉVÉNEMENT SÉLECTIONNÉ" FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" />
+            <ScrollViewer MaxHeight="100" VerticalScrollBarVisibility="Auto" Margin="0,6,0,0">
+              <TextBlock x:Name="SelectedActivityDetails" Text="Sélectionne une ligne pour voir les éléments observés, la décision et les preuves associées."
+                         FontSize="11" Foreground="{StaticResource TextBrush}" TextWrapping="Wrap" />
+            </ScrollViewer>
+            <TextBlock x:Name="EmptyState" Text="Aucune activité locale enregistrée pour le moment."
+                       FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,0" />
+          </StackPanel>
+        </Border>
       </Grid>
     </Border>
 
-    <TextBlock Grid.Row="4" Text="La présence d’un processus et l’état du pipe sont deux informations distinctes. Cette page lit les journaux locaux; le transport reste « non vérifié » tant qu’un contrôle dédié ne l’a pas confirmé."
+    <TextBlock x:Name="SensorCoverageStatus" Grid.Row="4" Text="Capteurs D2 : état à interroger auprès du service."
+               FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,12,2,0" />
+    <TextBlock x:Name="SimulationStatus" Grid.Row="5" Text="Simulation désactivée tant que le service D2 n’est pas joignable. Le scénario est fictif et ne lance aucun programme ni connexion réseau."
+               FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,12,2,0" />
+    <TextBlock Grid.Row="6" Text="La présence d’un processus et l’état du pipe sont deux informations distinctes. Cette page lit les journaux locaux; le transport reste « non vérifié » tant qu’un contrôle dédié ne l’a pas confirmé."
                FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,12,2,0" />
   </Grid>
 </UserControl>

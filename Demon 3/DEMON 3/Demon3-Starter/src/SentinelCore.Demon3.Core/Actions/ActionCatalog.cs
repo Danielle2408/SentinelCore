@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using SentinelCore.Demon3.Core.Decision;
 
 namespace SentinelCore.Demon3.Core.Actions;
@@ -17,7 +19,9 @@ public interface IDefenderQuickScanRunner
 public sealed class ActionCatalog
 {
     private readonly ConcurrentDictionary<string, Lazy<Task<ActionExecutionResult>>> _running = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _recentScans = new(StringComparer.Ordinal);
     private readonly IDefenderQuickScanRunner _scanRunner;
+    private static readonly TimeSpan ScanCooldown = TimeSpan.FromMinutes(15);
     public ActionCatalogMode Mode { get; }
     public bool RequiresOwnerApprovalForEnabledActions => Mode == ActionCatalogMode.DefenderQuickScanEnabled;
 
@@ -33,28 +37,68 @@ public sealed class ActionCatalog
         ArgumentNullException.ThrowIfNull(decision);
         ArgumentNullException.ThrowIfNull(signals);
         if (!Enum.IsDefined(decision.ProposedAction))
-            return Task.FromResult(Result("UNKNOWN", ActionExecutionStatus.BLOCKED_POLICY, "Action inconnue rejetée.", true));
+            return Task.FromResult(Result("UNKNOWN", ActionExecutionStatus.BLOCKED_POLICY, "Action inconnue rejetée par la politique.", false));
         if (decision.ProposedAction == ProposedAction.NONE)
-            return Task.FromResult(Result("NONE", ActionExecutionStatus.NOT_REQUIRED, "Aucune mesure système nécessaire.", true));
+            return Task.FromResult(Result("NONE", ActionExecutionStatus.NOT_REQUIRED, "Aucune mesure système n’était prévue par la décision.", false));
         if (decision.ProposedAction == ProposedAction.ISOLATE_FILE_REVIEW)
             return Task.FromResult(Result(decision.ProposedAction.ToString(), ActionExecutionStatus.BLOCKED_POLICY,
-                "Le confinement de fichier est une proposition de revue; aucun moteur de mise en quarantaine n’est installé.", true));
+                "Aucun moteur de mise en quarantaine n’est installé; le fichier n’a pas été modifié.", false));
+        if (decision.ProposedAction is ProposedAction.REQUEST_D1_SESSION_CONTEXT or ProposedAction.REQUEST_D1_VISUAL_CHECK)
+            return Task.FromResult(Result(decision.ProposedAction.ToString(), ActionExecutionStatus.NOT_REQUIRED,
+                "Cette demande de contexte ou d’identité relève du flux de collecte D1; le catalogue ne lance aucun scan ni changement système.", false));
         if (decision.ProposedAction != ProposedAction.RUN_DEFENDER_SCAN || decision.Risk != RiskLevel.HIGH
             || !signals.Any(x => x.SourceDaemon == "ThreatMonitor" && x.MessageType == "THREAT_FINDING"))
             return Task.FromResult(Result(decision.ProposedAction.ToString(), ActionExecutionStatus.BLOCKED_POLICY,
-                "La mesure ne correspond pas à une règle autorisée du catalogue.", true));
+                "La mesure ne correspond pas à une règle autorisée; aucune action système n’a été exécutée.", false));
 
         if (forceSimulation || Mode == ActionCatalogMode.SimulationOnly)
             return Task.FromResult(Result("RUN_DEFENDER_QUICK_SCAN", ActionExecutionStatus.SIMULATED,
                 "Simulation : une analyse rapide Microsoft Defender serait demandée.", true));
+        var strongFindings = signals.Where(x => x.SourceDaemon == "ThreatMonitor" && x.MessageType == "THREAT_FINDING"
+            && (x.Severity.Equals("HIGH", StringComparison.OrdinalIgnoreCase)
+                || x.Severity.Equals("CRITICAL", StringComparison.OrdinalIgnoreCase))
+            && x.Confidence is >= 0.90).ToArray();
+        if (strongFindings.Length == 0)
+            return Task.FromResult(Result("RUN_DEFENDER_QUICK_SCAN", ActionExecutionStatus.BLOCKED_POLICY,
+                "Analyse non lancée : aucun constat D2 fort avec une confiance d’au moins 90 %. Le rapport local est conservé.", false));
         if (decision.RequiresHumanApproval && !ownerApproved)
             return Task.FromResult(Result("RUN_DEFENDER_QUICK_SCAN", ActionExecutionStatus.BLOCKED_POLICY,
-                "L’analyse rapide réelle attend l’authentification et l’accord explicite du propriétaire.", true));
+                "L’analyse rapide attend l’authentification et l’accord explicite du propriétaire; elle n’a pas été lancée.", false));
         if (!OperatingSystem.IsWindows())
             return Task.FromResult(Result("RUN_DEFENDER_QUICK_SCAN", ActionExecutionStatus.FAILED, "Microsoft Defender est disponible uniquement sous Windows.", false));
 
+        var scanKey = BuildScanKey(strongFindings);
+        var now = DateTimeOffset.UtcNow;
+        if (!TryReserveScan(scanKey, now))
+            return Task.FromResult(Result("RUN_DEFENDER_QUICK_SCAN", ActionExecutionStatus.DUPLICATE,
+                "Une analyse Microsoft Defender du même indice a déjà été lancée au cours des 15 dernières minutes.", false));
+
         return _running.GetOrAdd(decision.CorrelationId,
             _ => new Lazy<Task<ActionExecutionResult>>(() => _scanRunner.RunAsync(cancellationToken), LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+    }
+
+    private bool TryReserveScan(string key, DateTimeOffset now)
+    {
+        while (true)
+        {
+            if (_recentScans.TryAdd(key, now)) return true;
+            if (!_recentScans.TryGetValue(key, out var previous)) continue;
+            if (now - previous <= ScanCooldown) return false;
+            if (_recentScans.TryUpdate(key, now, previous)) return true;
+        }
+    }
+
+    private static string BuildScanKey(IEnumerable<DecisionEvidence> findings)
+    {
+        var signature = string.Join('\n', findings.Select(finding =>
+        {
+            var processes = finding.AiFacts?.FirstOrDefault(fact => fact.StartsWith("suspectProcesses=", StringComparison.Ordinal))
+                ?? "suspectProcesses=unknown";
+            var launch = finding.AiFacts?.FirstOrDefault(fact => fact.StartsWith("launchedAtUtc=", StringComparison.Ordinal))
+                ?? "launchedAtUtc=unknown";
+            return string.Join('|', finding.ReasonCode ?? "UNKNOWN", processes, launch);
+        }).Order(StringComparer.Ordinal));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(signature)));
     }
 
     private sealed class DefenderQuickScanRunner : IDefenderQuickScanRunner

@@ -138,6 +138,7 @@ public sealed class SysmonEventNormalizer : IEventNormalizer<SysmonRecord>
             AddIfPresent(fields, "fixtureDescription", Get("FixtureDescription"));
             AddIfPresent(fields, "synthetic", Get("FixtureSynthetic"));
             AddIfPresent(fields, "targetObject", Get("TargetObject"));
+            AddIfPresent(fields, "processMonitorMode", Get("ProcessMonitorMode"));
 
             var remoteHostCandidates = new[] { Get("DestinationHostname"), Get("DestinationIp"), Get("QueryName") }
                 .Where(x => !string.IsNullOrWhiteSpace(x)).ToArray();
@@ -148,9 +149,10 @@ public sealed class SysmonEventNormalizer : IEventNormalizer<SysmonRecord>
                 .FirstOrDefault(x => x.StartsWith("SHA256=", StringComparison.OrdinalIgnoreCase))?[7..];
             var hash = IsSha256(hashCandidate) ? hashCandidate : null;
             if (!string.IsNullOrWhiteSpace(hashCandidate) && hash is null) fields["invalidSha256"] = "true";
-            var stable = Encoding.UTF8.GetBytes($"Sysmon|{numericRecordId.ToString(CultureInfo.InvariantCulture)}");
+            var sourceName = record.SourceName == "WindowsProcessMonitor" ? "WindowsProcessMonitor" : "Sysmon";
+            var stable = Encoding.UTF8.GetBytes($"{sourceName}|{numericRecordId.ToString(CultureInfo.InvariantCulture)}");
             result = new CanonicalEvent(
-                Convert.ToHexString(SHA256.HashData(stable)).ToLowerInvariant(), timestamp.ToUniversalTime(), "Sysmon",
+                Convert.ToHexString(SHA256.HashData(stable)).ToLowerInvariant(), timestamp.ToUniversalTime(), sourceName,
                 recordId, Environment.MachineName, type.Value,
                 Int(Get("ProcessId") ?? (eventId == 10 ? Get("SourceProcessId") : null)),
                 Get("ProcessGuid") ?? (eventId == 10 ? Get("SourceProcessGuid") : null),

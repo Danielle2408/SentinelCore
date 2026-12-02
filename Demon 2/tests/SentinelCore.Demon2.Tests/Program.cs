@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Buffers.Binary;
 using System.IO.Pipes;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using SentinelCore.Demon2.Core;
@@ -19,8 +20,13 @@ internal static class Demon2Checks
         try
         {
             await Check("Sysmon event normalization", NormalizeSysmonEvents);
+            if (OperatingSystem.IsWindows())
+                await Check("D2 desktop demo fixtures traverse detection and stay synthetic", ValidateD2DemoFixtures);
             await Check("Defender events normalize into privacy-minimized findings", NormalizeDefenderEvents);
+            await Check("Removable-media scan events normalize into local audit records", NormalizeRemovableMediaEvents);
             await Check("PowerShell 4104 events produce category-only script findings", NormalizePowerShellEvents);
+            if (OperatingSystem.IsWindows()) await Check("PowerShell policy limitation appears in sensor health", PowerShellConfigurationHealth);
+            await Check("PowerShell 4104 policy status is explicit and read-only", PowerShellPolicyClassification);
             await Check("Security input and diagnostic logging boundaries", SecurityInputBoundaries);
             await Check("Common envelope validation and JSONL", ValidateAndPublishEnvelope);
             await Check("SESSION_CONTEXT_RESPONSE category validation", ValidateSessionContextResponse);
@@ -148,6 +154,68 @@ internal static class Demon2Checks
         return Task.CompletedTask;
     }
 
+    [SupportedOSPlatform("windows")]
+    private static Task ValidateD2DemoFixtures()
+    {
+        var cases = new[]
+        {
+            (Id: D2SimulationPipe.DownloadScriptNetworkScenario, ExpectedRule: "download_chain"),
+            (Id: D2SimulationPipe.RapidFileChangeBurstScenario, ExpectedRule: "file_burst")
+        };
+        foreach (var testCase in cases)
+        {
+            var raw = D2SimulationPipe.CreateFixture(Guid.NewGuid(), testCase.Id);
+            True(raw.Count > 0, $"{testCase.Id} must generate events.");
+            True(raw.All(record => record.SourceName == "Sysmon" && record.BookmarkXml is null),
+                $"{testCase.Id} can inject generated cursor-free Sysmon records only.");
+
+            var normalizer = new SysmonEventNormalizer();
+            var events = new List<CanonicalEvent>();
+            foreach (var record in raw)
+            {
+                True(normalizer.TryNormalize(record, out var item, out var error),
+                    $"{testCase.Id} fixture should normalize: {error}");
+                True(item!.Fields?.GetValueOrDefault("synthetic") == "true",
+                    $"{testCase.Id} must stay marked synthetic after normalization.");
+                events.Add(item);
+            }
+
+            var detector = new DetectionEngine();
+            var findings = events.SelectMany(item => detector.Evaluate(item, events,
+                item.TimestampUtc.AddSeconds(1)).Findings).ToArray();
+            True(findings.Any(finding => finding.RuleId == testCase.ExpectedRule),
+                $"{testCase.Id} should trigger the real {testCase.ExpectedRule} rule.");
+        }
+
+        True(D2SimulationPipe.CreateFixture(Guid.NewGuid(), D2SimulationPipe.RapidFileChangeBurstScenario)
+            .Count == 30, "The rapid file-change demonstration injects telemetry only; it does not create files.");
+        Throws<ArgumentOutOfRangeException>(() => D2SimulationPipe.CreateFixture(Guid.NewGuid(), "arbitrary-command"),
+            "The simulator must reject arbitrary scenario names.");
+        return Task.CompletedTask;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static async Task PowerShellConfigurationHealth()
+    {
+        await using var source = new PowerShellScriptBlockEventSource();
+        source.SetConfigurationStatus(PowerShellScriptBlockPolicy.Classify(null, null));
+        var health = source.GetHealth();
+        Equal(TelemetryState.Unavailable, health.State, "A watcher that has not started must be reported unavailable.");
+        True(health.Error?.Contains("POWERSHELL_4104_UNCONFIGURED", StringComparison.Ordinal) == true,
+            "The policy reason must remain visible in sensor health.");
+    }
+
+    private static Task PowerShellPolicyClassification()
+    {
+        True(PowerShellScriptBlockPolicy.Classify(true, false).StartsWith("POWERSHELL_4104_READY", StringComparison.Ordinal), "Machine policy enabled takes precedence.");
+        True(PowerShellScriptBlockPolicy.Classify(false, true).StartsWith("POWERSHELL_4104_DISABLED", StringComparison.Ordinal), "Machine policy disabled takes precedence over user policy.");
+        True(PowerShellScriptBlockPolicy.Classify(null, true).StartsWith("POWERSHELL_4104_READY", StringComparison.Ordinal), "Enabled user policy is reported ready.");
+        True(PowerShellScriptBlockPolicy.Classify(null, false).StartsWith("POWERSHELL_4104_DISABLED", StringComparison.Ordinal), "Disabled user policy is reported accurately.");
+        True(PowerShellScriptBlockPolicy.Classify(null, null).StartsWith("POWERSHELL_4104_UNCONFIGURED", StringComparison.Ordinal), "Missing policy is reported without writing it.");
+        True(PowerShellScriptBlockPolicy.Classify(null, null, accessDenied: true).StartsWith("POWERSHELL_4104_ACCESS_DENIED", StringComparison.Ordinal), "Unreadable policy is distinguishable from missing policy.");
+        return Task.CompletedTask;
+    }
+
     private static Task NormalizeDefenderEvents()
     {
         var normalizer = new WindowsSecurityEventNormalizer();
@@ -178,6 +246,10 @@ internal static class Demon2Checks
         Equal(ThreatSeverity.critical, finding.Severity, "A Defender severe classification maps to critical risk.");
         Equal(.99, finding.Confidence, "A native Defender detection uses the documented high-confidence rule.");
         Equal(1, finding.EvidenceRefs.Count, "The finding must resolve to its locally stored Defender event.");
+        var futureAlert = alert with { EventId = "future-defender-alert", TimestampUtc = Now.AddDays(1) };
+        var futureFinding = new DetectionEngine().Evaluate(futureAlert, [futureAlert], Now).Findings.Single();
+        Equal("future-defender-alert", futureFinding.EvidenceRefs.Single(),
+            "A direct Defender alert outside the correlation window must retain itself as evidence without crashing the monitor.");
 
         var protectionXml = EventXmlForDefender(5001, 602);
         True(normalizer.TryNormalize(new SysmonRecord(protectionXml, null, SourceName: "WindowsDefender"),
@@ -255,6 +327,36 @@ internal static class Demon2Checks
         return Task.CompletedTask;
     }
 
+    private static Task NormalizeRemovableMediaEvents()
+    {
+        var scanId = Guid.NewGuid().ToString("D");
+        var xml = EventXml(3, 801, "ScanId", scanId,
+            ("DriveRoot", @"E:\"), ("Status", "COMPLETED_NO_DETECTION_RECORDED"),
+            ("Scanner", "Microsoft Defender Antivirus"), ("ExitCode", "0"),
+            ("MatchingDetectionEvents", "0"),
+            ("Summary", "Aucune détection correspondant à ce lecteur n’a été enregistrée pendant cette période."));
+        True(RemovableMediaEventNormalizer.TryNormalize(new SysmonRecord(xml, null, SourceName: "RemovableMedia"),
+            out var item, out var reason), "A bounded USB scan event should normalize: " + reason);
+        Equal(ThreatEventType.REMOVABLE_MEDIA_SCAN_COMPLETED, item!.EventType,
+            "A completed Defender scan is an audit event, not an independent threat verdict.");
+        Equal(@"E:\", item.TargetPath, "The scan report identifies only the selected drive root.");
+        Equal(scanId.Replace("-", "", StringComparison.Ordinal), item.Fields?.GetValueOrDefault("correlationId"),
+            "The insertion and scan lifecycle use one correlation ID.");
+        Equal(0, new DetectionEngine().Evaluate(item, [item], Now).Findings.Count,
+            "A scan with no matching detection does not create a threat finding.");
+
+        var invalid = EventXml(3, 802, "ScanId", scanId, ("DriveRoot", @"E:\private\"),
+            ("Status", "COMPLETED"), ("Scanner", "Microsoft Defender Antivirus"),
+            ("Summary", "bounded summary"));
+        True(!RemovableMediaEventNormalizer.TryNormalize(new SysmonRecord(invalid, null, SourceName: "RemovableMedia"),
+            out _, out _), "A report cannot select an arbitrary path below a drive root.");
+        var unapproved = EventXml(3, 803, "ScanId", scanId, ("DriveRoot", @"E:\"),
+            ("RawThreatName", "must-not-be-stored"));
+        True(!RemovableMediaEventNormalizer.TryNormalize(new SysmonRecord(unapproved, null, SourceName: "RemovableMedia"),
+            out _, out _), "The report parser rejects fields outside its small allowlist.");
+        return Task.CompletedTask;
+    }
+
     private static async Task SecurityInputBoundaries()
     {
         var directory = Path.Combine(Path.GetTempPath(), "sentinelcore-d2-log-" + Guid.NewGuid().ToString("N"));
@@ -307,6 +409,11 @@ internal static class Demon2Checks
         var finding = MakeFinding("rule", ["e1"]) with { FirstSeenUtc = testNow, LastSeenUtc = testNow, ExpiresAtUtc = testNow.AddMinutes(1) };
         var envelope = InterDaemonEnvelopeFactory.ForFinding(finding, testNow);
         True(InterDaemonEnvelopeValidator.TryValidate(envelope, testNow, out _), "Valid v1 finding envelope should pass.");
+        True(envelope.Payload.TryGetProperty("synthetic", out var ordinarySynthetic) && ordinarySynthetic.ValueKind == JsonValueKind.False,
+            "Production findings must explicitly retain a non-synthetic provenance marker.");
+        var fixtureEnvelope = InterDaemonEnvelopeFactory.ForFinding(finding, testNow, synthetic: true);
+        True(fixtureEnvelope.Payload.TryGetProperty("synthetic", out var fixtureSynthetic) && fixtureSynthetic.ValueKind == JsonValueKind.True,
+            "Synthetic D2 findings must carry their provenance marker across the inter-daemon contract.");
         var expired = envelope with { ExpiresAtUtc = testNow.AddSeconds(-1) };
         True(!InterDaemonEnvelopeValidator.TryValidate(expired, testNow, out _), "Expired messages must be rejected.");
         var action = envelope with { MessageType = "ACTION_REQUEST" };
@@ -854,10 +961,27 @@ internal static class Demon2Checks
             }
             finally
             {
-                SqliteConnection.ClearAllPools();
-                if (File.Exists(dbPath)) File.Delete(dbPath);
-                if (File.Exists(dbPath + "-wal")) File.Delete(dbPath + "-wal");
-                if (File.Exists(dbPath + "-shm")) File.Delete(dbPath + "-shm");
+                for (var attempt = 0; attempt < 10; attempt++)
+                {
+                    SqliteConnection.ClearAllPools();
+                    try
+                    {
+                        if (File.Exists(dbPath)) File.Delete(dbPath);
+                        if (File.Exists(dbPath + "-wal")) File.Delete(dbPath + "-wal");
+                        if (File.Exists(dbPath + "-shm")) File.Delete(dbPath + "-shm");
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        if (attempt == 9) break; // Ignore transient external Windows scanner/indexer locks on %TEMP% cleanup.
+                        if (attempt == 2)
+                        {
+                            GC.Collect();
+                            GC.WaitForPendingFinalizers();
+                        }
+                        await Task.Delay(100);
+                    }
+                }
             }
 
             if (definition.Id == "D2-043")

@@ -59,6 +59,15 @@ internal static class BackgroundBrokerChecks
         }, DateTimeOffset.UtcNow.AddSeconds(-1)));
         check(approvalCalls == 1 && !ReadBoolean(sent[^1].Payload, "approved"), "broker refuses expired owner approval without prompting");
 
+        var lockDeadline = DateTimeOffset.UtcNow.AddMinutes(10);
+        await processor.HandleAsync(Envelope("MASTER_AUTH_REQUIRED", "identity-lock-1", new
+        {
+            challengeId = "lock-challenge-1", actionId = "IDENTITY_LOCK_SCREEN", deadlineUtc = lockDeadline
+        }, lockDeadline));
+        check(approvalCalls == 2 && ReadBoolean(sent[^1].Payload, "approved")
+            && ReadString(sent[^1].Payload, "reasonCode") == "IDENTITY_LOCK_OWNER_CONFIRMED",
+            "broker accepts IDENTITY_LOCK_SCREEN challenge within 15-minute window");
+
         var beforeUnknown = sent.Count;
         await processor.HandleAsync(Envelope("UNKNOWN_MESSAGE", "unknown-1", new { ignored = true }, now));
         check(sent.Count == beforeUnknown, "broker ignores unsupported message types");

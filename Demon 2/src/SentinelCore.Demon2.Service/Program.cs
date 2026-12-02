@@ -1,5 +1,6 @@
 using SentinelCore.Demon2.Core;
 using System.Runtime.Versioning;
+using Microsoft.Win32;
 
 namespace SentinelCore.Demon2.Service;
 
@@ -21,6 +22,8 @@ internal static class Program
         Console.SetError(log);
         try
         {
+            var scriptBlockLogging = ReadPowerShellScriptBlockLoggingStatus();
+            Console.WriteLine(scriptBlockLogging);
             var databasePath = Path.Combine(root, "events.sqlite");
             var retentionDays = int.TryParse(Environment.GetEnvironmentVariable("SENTINELCORE_D2_RETENTION_DAYS"), out var configuredDays) ? configuredDays : 7;
             if (retentionDays is < 1 or > 365) throw new InvalidOperationException("SENTINELCORE_D2_RETENTION_DAYS must be between 1 and 365.");
@@ -30,13 +33,19 @@ internal static class Program
             var sysmonBookmark = await store.LoadCursorAsync("Sysmon");
             var defenderBookmark = await store.LoadCursorAsync("WindowsDefender");
             var powerShellBookmark = await store.LoadCursorAsync("PowerShell");
+            var powerShellSource = new PowerShellScriptBlockEventSource(powerShellBookmark);
+            powerShellSource.SetConfigurationStatus(scriptBlockLogging);
             var source = new CombinedWindowsSecurityEventSource(
                 new SysmonEventSource(sysmonBookmark),
+                new WindowsProcessStartEventSource(),
                 new WindowsDefenderEventSource(defenderBookmark),
-                new PowerShellScriptBlockEventSource(powerShellBookmark));
+                powerShellSource,
+                new RemovableMediaProtectionSource(Path.Combine(root, "usb-reports")));
+            Console.WriteLine("D2_USB_PROTECTION_READY | surveillance des lecteurs amovibles active; les nouveaux lecteurs détectés sont analysés par Microsoft Defender.");
             var pipeline = new ThreatMonitorPipeline(source, source, new WindowsSecurityEventNormalizer(), store,
                 new DetectionEngine(), bus);
-            try { WindowsServiceDispatcher.Run(pipeline.RunAsync); }
+            var simulator = new D2SimulationPipe(source, bus);
+            try { WindowsServiceDispatcher.Run(token => Task.WhenAll(pipeline.RunAsync(token), simulator.RunAsync(token))); }
             finally { await source.DisposeAsync(); }
         }
         catch (Exception ex)
@@ -46,6 +55,30 @@ internal static class Program
         }
         finally { Console.SetError(previousError); }
     }
+
+    private static string ReadPowerShellScriptBlockLoggingStatus()
+    {
+        if (!Environment.UserInteractive)
+            return "POWERSHELL_4104_UNCONFIGURED: D2 runs outside an interactive user session; policy remains managed by Windows.";
+
+        const string policySubKey = @"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging";
+        try
+        {
+            using var machinePolicy = Registry.LocalMachine.OpenSubKey(policySubKey, writable: false);
+            var machineValue = ReadPolicyValue(machinePolicy);
+            if (machineValue is not null) return PowerShellScriptBlockPolicy.Classify(machineValue, null);
+
+            using var userPolicy = Registry.CurrentUser.OpenSubKey(policySubKey, writable: false);
+            return PowerShellScriptBlockPolicy.Classify(null, ReadPolicyValue(userPolicy));
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            return PowerShellScriptBlockPolicy.Classify(null, null, accessDenied: true);
+        }
+    }
+
+    private static bool? ReadPolicyValue(RegistryKey? policy)
+        => policy?.GetValue("EnableScriptBlockLogging") is int value ? value == 1 : null;
 
     private static string? ParseDataDirectory(string[] args)
     {

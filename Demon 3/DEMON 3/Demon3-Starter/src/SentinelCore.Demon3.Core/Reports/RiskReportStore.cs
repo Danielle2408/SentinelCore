@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Security.Cryptography;
+using System.IO.Compression;
 using Microsoft.Data.Sqlite;
 using SentinelCore.Demon3.Core.Actions;
 using SentinelCore.Demon3.Core.AI;
@@ -23,10 +24,35 @@ public sealed class RiskReportStore
     private readonly string _directory;
     private string DatabasePath => Path.Combine(_directory, "decision-history.sqlite3");
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private bool _schemaInitialized;
+    private int _writesSincePrune;
 
     public RiskReportStore(string? directory = null)
     {
         _directory = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SentinelCore", "Demon3", "reports");
+    }
+
+    /// <summary>
+    /// Routine, familiar D1 context belongs in the session activity journal, not in the
+    /// security-decision history. Keep every escalation, uncertainty, technical finding,
+    /// synthetic exercise, or proposed response as a risk report.
+    /// </summary>
+    public static bool ShouldPersistDecision(RiskDecision decision, IReadOnlyList<DecisionEvidence> signals)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        ArgumentNullException.ThrowIfNull(signals);
+
+        if (decision.ProposedAction != ProposedAction.NONE
+            || decision.Risk != RiskLevel.LOW
+            || decision.Decision != DecisionKind.MONITOR
+            || signals.Any(x => x.IsSynthetic))
+            return true;
+
+        return !(signals.Count == 1
+            && signals[0].SourceDaemon == "HumanBehaviorMonitor"
+            && signals[0].MessageType == "USER_CONTEXT"
+            && signals[0].Severity == "LOW"
+            && signals[0].ReasonCode == "APPLICATION_AND_HOUR_SEEN_IN_PROFILE");
     }
 
     public async Task<RiskReport> SaveAsync(RiskDecision decision, IReadOnlyList<DecisionEvidence> signals,
@@ -37,34 +63,111 @@ public sealed class RiskReportStore
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Directory.CreateDirectory(_directory);
-            await using var connection = await OpenDatabaseAsync(cancellationToken).ConfigureAwait(false);
-            var patternKey = PatternKey(signals);
-            var previous = await FindPreviousAsync(connection, decision.CorrelationId, patternKey, cancellationToken).ConfigureAwait(false);
-            var comparison = CompareWithPrevious(previous, decision);
-            var report = new RiskReport(Guid.NewGuid(), DateTimeOffset.UtcNow, decision, signals.ToArray(), comparison, aiAdvice);
-            var stem = $"{report.CreatedAtUtc:yyyyMMddTHHmmssfffZ}_{report.ReportId:N}";
-            var reportJson = JsonSerializer.Serialize(report, JsonOptions);
-            await using (var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
-            {
-                await using var command = connection.CreateCommand();
-                command.Transaction = (SqliteTransaction)transaction;
-                command.CommandText = "INSERT INTO reports(report_id, correlation_id, pattern_key, created_at_utc, risk, decision, report_json) VALUES($id,$case,$pattern,$created,$risk,$decision,$json)";
-                command.Parameters.AddWithValue("$id", report.ReportId.ToString("D"));
-                command.Parameters.AddWithValue("$case", decision.CorrelationId);
-                command.Parameters.AddWithValue("$pattern", patternKey);
-                command.Parameters.AddWithValue("$created", report.CreatedAtUtc.ToString("O"));
-                command.Parameters.AddWithValue("$risk", decision.Risk.ToString());
-                command.Parameters.AddWithValue("$decision", decision.Decision.ToString());
-                command.Parameters.AddWithValue("$json", reportJson);
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            await File.WriteAllTextAsync(Path.Combine(_directory, stem + ".json"), reportJson, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
-            await File.WriteAllTextAsync(Path.Combine(_directory, stem + ".txt"), ToFrenchText(report), new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
-            return report;
+            return await SaveNewIncidentUnderLockAsync(decision, signals, aiAdvice, cancellationToken).ConfigureAwait(false);
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Saves or refreshes the single current report for an incident correlation. The report ID
+    /// stays stable so later evidence, action results, and queued Telegram PDFs refer to the
+    /// complete case instead of creating one visible report per incoming signal.
+    /// </summary>
+    public async Task<RiskReport> SaveOrUpdateIncidentAsync(RiskDecision decision,
+        IReadOnlyList<DecisionEvidence> signals, AdvisorOutcome? aiAdvice = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        ArgumentNullException.ThrowIfNull(signals);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            await using var connection = await OpenDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            await using var find = connection.CreateCommand();
+            find.CommandText = "SELECT report_id, report_json FROM reports WHERE correlation_id=$case ORDER BY created_at_utc DESC LIMIT 1";
+            find.Parameters.AddWithValue("$case", decision.CorrelationId);
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await reader.DisposeAsync().ConfigureAwait(false);
+                return await SaveNewIncidentUnderLockAsync(decision, signals, aiAdvice, cancellationToken).ConfigureAwait(false);
+            }
+            var reportId = reader.GetString(0);
+            var json = reader.GetString(1);
+            await reader.DisposeAsync().ConfigureAwait(false);
+            var current = JsonSerializer.Deserialize<RiskReport>(json, JsonOptions)
+                ?? throw new InvalidDataException("Rapport incident enregistré illisible.");
+            var patternKey = PatternKey(signals);
+            var keepAction = current.Decision.ProposedAction == decision.ProposedAction;
+            var actionResult = keepAction ? current.ActionResult : null;
+            var updatedDecision = actionResult is null ? decision : decision with { SimulationOnly = actionResult.SimulationOnly };
+            var contextChanged = current.Decision.Risk != decision.Risk
+                || current.Decision.Decision != decision.Decision
+                || current.Decision.ProposedAction != decision.ProposedAction
+                || current.Decision.Explanation != decision.Explanation
+                || !current.Signals.SequenceEqual(signals);
+            var updated = current with
+            {
+                Decision = updatedDecision,
+                Signals = signals.ToArray(),
+                Comparison = CompareWithPrevious(current, decision),
+                AiAdvice = aiAdvice ?? (contextChanged ? null : current.AiAdvice),
+                ActionResult = actionResult
+            };
+            var updatedJson = JsonSerializer.Serialize(updated, JsonOptions);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE reports SET pattern_key=$pattern, risk=$risk, decision=$decision, report_json=$json WHERE report_id=$id";
+            command.Parameters.AddWithValue("$pattern", patternKey);
+            command.Parameters.AddWithValue("$risk", decision.Risk.ToString());
+            command.Parameters.AddWithValue("$decision", decision.Decision.ToString());
+            command.Parameters.AddWithValue("$json", updatedJson);
+            command.Parameters.AddWithValue("$id", reportId);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await RewriteReportFilesAsync(reportId, updatedJson, updated, cancellationToken).ConfigureAwait(false);
+            return updated;
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task<RiskReport> SaveNewIncidentUnderLockAsync(RiskDecision decision,
+        IReadOnlyList<DecisionEvidence> signals, AdvisorOutcome? aiAdvice, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(_directory);
+        await using var connection = await OpenDatabaseAsync(cancellationToken).ConfigureAwait(false);
+        var patternKey = PatternKey(signals);
+        var previous = await FindPreviousAsync(connection, decision.CorrelationId, patternKey, cancellationToken).ConfigureAwait(false);
+        var comparison = CompareWithPrevious(previous, decision);
+        var report = new RiskReport(Guid.NewGuid(), DateTimeOffset.UtcNow, decision, signals.ToArray(), comparison, aiAdvice);
+        var stem = $"{report.CreatedAtUtc:yyyyMMddTHHmmssfffZ}_{report.ReportId:N}";
+        var reportJson = JsonSerializer.Serialize(report, JsonOptions);
+        await using (var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = (SqliteTransaction)transaction;
+            command.CommandText = "INSERT INTO reports(report_id, correlation_id, pattern_key, created_at_utc, risk, decision, report_json) VALUES($id,$case,$pattern,$created,$risk,$decision,$json)";
+            command.Parameters.AddWithValue("$id", report.ReportId.ToString("D"));
+            command.Parameters.AddWithValue("$case", decision.CorrelationId);
+            command.Parameters.AddWithValue("$pattern", patternKey);
+            command.Parameters.AddWithValue("$created", report.CreatedAtUtc.ToString("O"));
+            command.Parameters.AddWithValue("$risk", decision.Risk.ToString());
+            command.Parameters.AddWithValue("$decision", decision.Decision.ToString());
+            command.Parameters.AddWithValue("$json", reportJson);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (++_writesSincePrune >= 100)
+            {
+                _writesSincePrune = 0;
+                await using var prune = connection.CreateCommand();
+                prune.Transaction = (SqliteTransaction)transaction;
+                prune.CommandText = "DELETE FROM reports WHERE created_at_utc < $cutoff";
+                prune.Parameters.AddWithValue("$cutoff", DateTimeOffset.UtcNow.AddDays(-30).ToString("O"));
+                await prune.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        await File.WriteAllTextAsync(Path.Combine(_directory, stem + ".json"), reportJson, new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(_directory, stem + ".txt"), ToFrenchText(report), new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
+        return report;
     }
 
     public async Task<IReadOnlyList<RiskReport>> ReadRecentAsync(int maximum = 100, CancellationToken cancellationToken = default)
@@ -165,6 +268,134 @@ public sealed class RiskReportStore
             return true;
         }
         finally { CryptographicOperations.ZeroMemory(pdf); }
+    }
+
+    /// <summary>
+    /// Exports an analyst-ready incident package: the selected report, up to 49 recent
+    /// non-synthetic reports with the same normalized signal pattern, a chronological
+    /// JSON timeline, a readable summary, a PDF and a SHA-256 manifest.
+    /// </summary>
+    public async Task<bool> ExportInvestigationPackageAsync(Guid reportId, string destinationPath,
+        CancellationToken cancellationToken = default)
+    {
+        if (reportId == Guid.Empty) throw new ArgumentException("Identifiant de rapport requis.", nameof(reportId));
+        if (string.IsNullOrWhiteSpace(destinationPath)) throw new ArgumentException("Destination requise.", nameof(destinationPath));
+
+        RiskReport? selected;
+        IReadOnlyList<RiskReport> related;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!File.Exists(DatabasePath)) return false;
+            await using var connection = await OpenDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            await using var find = connection.CreateCommand();
+            find.CommandText = "SELECT pattern_key, report_json FROM reports WHERE report_id=$id";
+            find.Parameters.AddWithValue("$id", reportId.ToString("D"));
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return false;
+            var patternKey = reader.GetString(0);
+            try { selected = JsonSerializer.Deserialize<RiskReport>(reader.GetString(1), JsonOptions); }
+            catch (JsonException) { return false; }
+            if (selected?.ReportId != reportId) return false;
+            await reader.DisposeAsync().ConfigureAwait(false);
+
+            related = [];
+            if (patternKey.Length > 0 && selected.Signals.All(x => !x.IsSynthetic))
+            {
+                await using var matching = connection.CreateCommand();
+                matching.CommandText = "SELECT report_json FROM reports WHERE pattern_key=$pattern AND created_at_utc >= $since ORDER BY created_at_utc DESC LIMIT 200";
+                matching.Parameters.AddWithValue("$pattern", patternKey);
+                matching.Parameters.AddWithValue("$since", DateTimeOffset.UtcNow.AddDays(-7).ToString("O"));
+                var matches = new List<RiskReport>();
+                await using var matchReader = await matching.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await matchReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        if (JsonSerializer.Deserialize<RiskReport>(matchReader.GetString(0), JsonOptions) is { } item
+                            && !item.Signals.Any(x => x.IsSynthetic)) matches.Add(item);
+                    }
+                    catch (JsonException) { }
+                }
+                related = matches.Where(x => x.ReportId != selected.ReportId)
+                    .OrderByDescending(x => x.CreatedAtUtc).Take(49).ToArray();
+            }
+        }
+        finally { _gate.Release(); }
+
+        var pdf = await CreatePdfAsync(reportId, cancellationToken).ConfigureAwait(false);
+        if (pdf is null) return false;
+        var entries = new SortedDictionary<string, byte[]>(StringComparer.Ordinal)
+        {
+            ["rapport-principal.json"] = JsonSerializer.SerializeToUtf8Bytes(selected, JsonOptions),
+            ["rapport-principal.txt"] = Encoding.UTF8.GetBytes(ToFrenchText(selected)),
+            ["rapport-principal.pdf"] = pdf,
+            ["chronologie.json"] = JsonSerializer.SerializeToUtf8Bytes(
+                related.Append(selected).OrderBy(x => x.CreatedAtUtc).Select(x => new
+                {
+                    x.ReportId,
+                    x.CreatedAtUtc,
+                    x.Decision.CorrelationId,
+                    risk = x.Decision.Risk.ToString(),
+                    decision = x.Decision.Decision.ToString(),
+                    signals = x.Signals.OrderBy(s => s.ObservedAtUtc).Select(s => new
+                    {
+                        s.ObservedAtUtc, s.SourceDaemon, s.MessageType, s.Severity, s.ReasonCode,
+                        s.EvidenceRefs, s.ContextSummary
+                    })
+                }), JsonOptions)
+        };
+        foreach (var (index, report) in related.OrderBy(x => x.CreatedAtUtc).Select((item, index) => (index, item)))
+            entries[$"rapports-lies/rapport-{index + 1:D2}.json"] = JsonSerializer.SerializeToUtf8Bytes(report, JsonOptions);
+
+        var manifest = new
+        {
+            schemaVersion = 1,
+            packageType = "SENTINELCORE_D3_INVESTIGATION",
+            generatedAtUtc = DateTimeOffset.UtcNow,
+            selectedReportId = selected.ReportId,
+            selectedCorrelationId = selected.Decision.CorrelationId,
+            matchingReportCount = related.Count,
+            relationship = "Même empreinte de signaux D1/D2 dans les sept derniers jours; cela indique une forme similaire, pas une identité certaine d’incident.",
+            contents = entries.Select(entry => new
+            {
+                path = entry.Key,
+                sizeBytes = entry.Value.Length,
+                sha256 = Convert.ToHexString(SHA256.HashData(entry.Value))
+            }).ToArray()
+        };
+        entries["MANIFEST.json"] = JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions);
+
+        var fullPath = Path.GetFullPath(destinationPath);
+        var directory = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(directory)) throw new ArgumentException("Destination ZIP invalide.", nameof(destinationPath));
+        Directory.CreateDirectory(directory);
+        var temporaryPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using (var file = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            using (var archive = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var (path, contents) in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var entry = archive.CreateEntry(path, CompressionLevel.Optimal);
+                    await using var output = entry.Open();
+                    await output.WriteAsync(contents, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, fullPath, overwrite: true);
+            return true;
+        }
+        finally
+        {
+            foreach (var contents in entries.Values)
+                CryptographicOperations.ZeroMemory(contents);
+            try { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
+            catch (IOException) { }
+        }
     }
 
     private byte[]? TryReadVisualEvidence(RiskReport report)
@@ -313,13 +544,12 @@ public sealed class RiskReportStore
             var current = JsonSerializer.Deserialize<RiskReport>(json, JsonOptions);
             if (current is null) return null;
             var patternKey = PatternKey(signals);
-            var previous = await FindPreviousExcludingAsync(connection, decision.CorrelationId, patternKey, reportId, cancellationToken).ConfigureAwait(false);
             var updated = current with
             {
                 Decision = decision,
                 Signals = signals.ToArray(),
                 AiAdvice = advice,
-                Comparison = CompareWithPrevious(previous, decision)
+                Comparison = CompareWithPrevious(current, decision)
             };
             var updatedJson = JsonSerializer.Serialize(updated, JsonOptions);
             await using var command = connection.CreateCommand();
@@ -382,6 +612,44 @@ public sealed class RiskReportStore
         finally { _gate.Release(); }
     }
 
+    public async Task<RiskReport?> AppendReasonCodeForCorrelationAsync(string correlationId, string reasonCode,
+        string? explanationSuffix = null, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(correlationId) || string.IsNullOrWhiteSpace(reasonCode)) return null;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!File.Exists(DatabasePath)) return null;
+            await using var connection = await OpenDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            await using var find = connection.CreateCommand();
+            find.CommandText = "SELECT report_id, report_json FROM reports WHERE correlation_id=$case ORDER BY created_at_utc DESC LIMIT 1";
+            find.Parameters.AddWithValue("$case", correlationId);
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+            var reportId = reader.GetString(0);
+            var json = reader.GetString(1);
+            await reader.DisposeAsync().ConfigureAwait(false);
+            var report = JsonSerializer.Deserialize<RiskReport>(json, JsonOptions);
+            if (report is null) return null;
+            var codes = report.Decision.ReasonCodes.Contains(reasonCode, StringComparer.Ordinal)
+                ? report.Decision.ReasonCodes
+                : report.Decision.ReasonCodes.Append(reasonCode).Take(32).ToArray();
+            var explanation = string.IsNullOrWhiteSpace(explanationSuffix) || report.Decision.Explanation.Contains(explanationSuffix, StringComparison.Ordinal)
+                ? report.Decision.Explanation
+                : $"{report.Decision.Explanation} {explanationSuffix}";
+            var updated = report with { Decision = report.Decision with { ReasonCodes = codes, Explanation = explanation } };
+            var updatedJson = JsonSerializer.Serialize(updated, JsonOptions);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE reports SET report_json=$json WHERE report_id=$id";
+            command.Parameters.AddWithValue("$json", updatedJson);
+            command.Parameters.AddWithValue("$id", reportId);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await RewriteReportFilesAsync(reportId, updatedJson, updated, cancellationToken).ConfigureAwait(false);
+            return updated;
+        }
+        finally { _gate.Release(); }
+    }
+
     private async Task RewriteReportFilesAsync(string reportId, string reportJson, RiskReport report, CancellationToken token)
     {
         var suffix = Guid.Parse(reportId).ToString("N");
@@ -397,8 +665,10 @@ public sealed class RiskReportStore
         try
         {
             await connection.OpenAsync(token).ConfigureAwait(false);
+            if (_schemaInitialized) return connection;
+
             await using var command = connection.CreateCommand();
-            command.CommandText = "CREATE TABLE IF NOT EXISTS reports(report_id TEXT PRIMARY KEY, correlation_id TEXT NOT NULL, created_at_utc TEXT NOT NULL, risk TEXT NOT NULL, decision TEXT NOT NULL, report_json TEXT NOT NULL);";
+            command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS reports(report_id TEXT PRIMARY KEY, correlation_id TEXT NOT NULL, created_at_utc TEXT NOT NULL, risk TEXT NOT NULL, decision TEXT NOT NULL, report_json TEXT NOT NULL);";
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
             await using var columns = connection.CreateCommand();
             columns.CommandText = "PRAGMA table_info(reports)";
@@ -411,6 +681,7 @@ public sealed class RiskReportStore
             migration.CommandText = (hasPatternKey ? string.Empty : "ALTER TABLE reports ADD COLUMN pattern_key TEXT NOT NULL DEFAULT ''; ")
                 + "CREATE INDEX IF NOT EXISTS ix_reports_correlation_time ON reports(correlation_id, created_at_utc DESC); CREATE INDEX IF NOT EXISTS ix_reports_pattern_time ON reports(pattern_key, created_at_utc DESC);";
             await migration.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            _schemaInitialized = true;
             return connection;
         }
         catch
@@ -424,18 +695,6 @@ public sealed class RiskReportStore
     {
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT report_json FROM reports WHERE correlation_id=$case OR pattern_key=$pattern ORDER BY CASE WHEN correlation_id=$case THEN 0 ELSE 1 END, created_at_utc DESC LIMIT 1";
-        command.Parameters.AddWithValue("$case", correlationId);
-        command.Parameters.AddWithValue("$pattern", patternKey);
-        var result = await command.ExecuteScalarAsync(token).ConfigureAwait(false);
-        return result is string json ? JsonSerializer.Deserialize<RiskReport>(json, JsonOptions) : null;
-    }
-
-    private static async Task<RiskReport?> FindPreviousExcludingAsync(SqliteConnection connection, string correlationId,
-        string patternKey, string excludedReportId, CancellationToken token)
-    {
-        await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT report_json FROM reports WHERE report_id<>$exclude AND (correlation_id=$case OR pattern_key=$pattern) ORDER BY CASE WHEN correlation_id=$case THEN 0 ELSE 1 END, created_at_utc DESC LIMIT 1";
-        command.Parameters.AddWithValue("$exclude", excludedReportId);
         command.Parameters.AddWithValue("$case", correlationId);
         command.Parameters.AddWithValue("$pattern", patternKey);
         var result = await command.ExecuteScalarAsync(token).ConfigureAwait(false);
@@ -467,49 +726,98 @@ public sealed class RiskReportStore
 
     private static string ToFrenchText(RiskReport report)
     {
+        var meta = RiskReportPdfWriter.ExtractIncidentMetadata(report);
         var b = new StringBuilder();
-        b.AppendLine("RAPPORT DE RISQUE SENTINELCORE — DÉMON 3");
-        b.AppendLine($"Date UTC : {report.CreatedAtUtc:O}");
-        b.AppendLine($"Référence : {report.Decision.CorrelationId}");
-        b.AppendLine($"Niveau : {report.Decision.Risk}");
-        b.AppendLine($"Décision : {report.Decision.Decision}");
-        b.AppendLine($"Mesure proposée : {report.Decision.ProposedAction}");
-        b.AppendLine($"Mode simulation : {(report.Decision.SimulationOnly ? "oui" : "non")}");
-        if (report.ActionResult is { } action)
-            b.AppendLine($"Résultat de mesure : {action.ActionId} — {action.Status} — {action.Explanation}");
-        b.AppendLine($"Validation humaine requise : {(report.Decision.RequiresHumanApproval ? "oui" : "non")}");
-        b.AppendLine($"Explication : {report.Decision.Explanation}");
-        b.AppendLine($"Motifs : {string.Join(", ", report.Decision.ReasonCodes)}");
-        b.AppendLine($"Preuves : {string.Join(", ", report.Decision.EvidenceRefs)}");
-        if (report.Attachments is { Count: > 0 })
+        b.AppendLine("RAPPORT SENTINELCORE — ANALYSE DE SÉCURITÉ");
+        b.AppendLine($"Date : {report.CreatedAtUtc.ToLocalTime():dd/MM/yyyy HH:mm:ss} (heure locale)");
+        b.AppendLine();
+        b.AppendLine("1. SYNTHÈSE");
+        b.AppendLine($"Niveau de criticité : {RiskReportPdfWriter.FrenchRisk(report.Decision.Risk.ToString())}");
+        b.AppendLine($"Processus suspect(s) : {meta.SuspectProcesses}");
+        if (!string.IsNullOrWhiteSpace(meta.ParentProcesses))
+            b.AppendLine($"Processus parent(s) : {meta.ParentProcesses}");
+        b.AppendLine($"Heure de lancement observée : {meta.LaunchedAtLocal} (heure locale)");
+        b.AppendLine($"Profil opérateur concerné : {meta.ProfileId}");
+        b.AppendLine(RiskReportPdfWriter.PlainLanguageSummary(report));
+        b.AppendLine(FrenchNarrativePolicy.KeepFrench(report.Decision.Explanation,
+            "La décision repose sur les constats techniques et comportementaux consolidés."));
+        b.AppendLine();
+        b.AppendLine("2. CONSTATS OBSERVÉS");
+        if (report.Signals.Count == 0) b.AppendLine("Aucun événement n’est rattaché à cet incident.");
+        else
         {
-            b.AppendLine("Pièces jointes chiffrées :");
-            foreach (var attachment in report.Attachments) b.AppendLine($"- {attachment.Type} — {attachment.EvidenceRef} — {attachment.EncryptedPath} — SHA-256 {attachment.Sha256}");
+            b.AppendLine("Indicateurs remontés par les capteurs SentinelCore (D1/D2) :");
+            foreach (var signal in report.Signals.Take(100)) b.AppendLine("- " + RiskReportPdfWriter.ExplainSignal(signal));
         }
-        b.AppendLine($"Comparaison antérieure : {report.Comparison.Result} ({report.Comparison.Basis}) — {report.Comparison.Explanation}");
-        if (report.AiAdvice is { } advice)
+        b.AppendLine();
+        b.AppendLine("3. DÉCISION ET ACTION");
+        b.AppendLine(RiskReportPdfWriter.FrenchDecision(report.Decision.Decision.ToString()));
+        b.AppendLine("Action proposée : " + RiskReportPdfWriter.FrenchAction(report.Decision.ProposedAction.ToString()));
+        b.AppendLine("Accord du propriétaire requis : " + (report.Decision.RequiresHumanApproval ? "oui" : "non"));
+        b.AppendLine(RiskReportPdfWriter.DescribeAction(report));
+        if (report.Decision.ReasonCodes.Contains("AI_RISK_CAPPED_WITHOUT_STRONG_TECHNICAL_FINDING", StringComparer.Ordinal))
+            b.AppendLine("La criticité suggérée par l’analyse automatique a été ramenée au seuil technique faute d’indicateur D2 critique.");
+        if (report.ActionResult is { } action)
         {
-            var duration = advice.DurationMilliseconds is { } elapsed ? $", durée {elapsed:F0} ms" : string.Empty;
-            b.AppendLine($"Conseil IA local : {advice.Status} ({advice.Model}), code {advice.ErrorCode ?? "aucun"}{duration}");
-            if (advice.Advice is { } suggestion)
+            b.AppendLine("Résultat enregistré : " + RiskReportPdfWriter.FrenchActionStatus(action.Status.ToString()));
+            b.AppendLine(FrenchNarrativePolicy.KeepFrench(action.Explanation,
+                "Le détail de l’action n’est pas disponible en français."));
+        }
+        b.AppendLine();
+        b.AppendLine("4. ANALYSE AUTOMATIQUE");
+        if (report.AiAdvice is not { } advice)
+            b.AppendLine("Aucune analyse automatique n’est associée à ce dossier.");
+        else
+        {
+            var suggestion = advice.Advice is { } candidate && FrenchNarrativePolicy.IsFrenchAdvice(candidate) ? candidate : null;
+            var languageRejected = advice.Advice is not null && suggestion is null;
+            b.AppendLine("État : " + (languageRejected ? "texte écarté car il n’était pas entièrement en français" : RiskReportPdfWriter.FrenchAdvisorStatus(advice.Status.ToString())));
+            b.AppendLine("Cet avis aide à comprendre les signaux et complète les règles déterministes de SentinelCore.");
+            if (advice.DurationMilliseconds is { } elapsed && double.IsFinite(elapsed))
+                b.AppendLine($"Durée de l’analyse : {elapsed:F0} ms");
+            if (suggestion is null)
+                b.AppendLine("Analyse IA indisponible ou non exploitable. Le verdict s’appuie sur les règles déterministes de SentinelCore.");
+            else
             {
-                b.AppendLine($"Évaluation IA retenue : {suggestion.RiskBand} (confiance {suggestion.Confidence:P0}); mesure suggérée {suggestion.SuggestedMeasure}");
-                b.AppendLine($"Analyse : {suggestion.Assessment}");
-                b.AppendLine($"Résumé : {suggestion.Summary}");
-                b.AppendLine($"Justification : {suggestion.Rationale}");
-                foreach (var fact in suggestion.KeyFindings.Take(8)) b.AppendLine($"Fait reformulé par l’IA (à rapprocher des signaux bruts ci-dessous) : {fact}");
-                foreach (var explanation in suggestion.BenignExplanations.Take(8)) b.AppendLine($"Explication bénigne possible : {explanation}");
-                foreach (var hypothesis in suggestion.ThreatHypotheses.Take(8)) b.AppendLine($"Hypothèse de menace : {hypothesis}");
-                foreach (var uncertainty in suggestion.Uncertainties.Take(8)) b.AppendLine($"Incertitude : {uncertainty}");
+                b.AppendLine($"Criticité estimée : {RiskReportPdfWriter.FrenchRisk(suggestion.RiskBand.ToString())}.");
+                b.AppendLine($"Indice de confiance du modèle : {suggestion.Confidence:P0}.");
+                b.AppendLine("Mesure suggérée : " + RiskReportPdfWriter.FrenchAdviceMeasure(suggestion.SuggestedMeasure.ToString()) + ".");
+                b.AppendLine("Analyse : " + FrenchNarrativePolicy.KeepFrench(suggestion.Assessment,
+                    "Le texte de l’analyse a été écarté car il n’était pas entièrement en français."));
+                if (!string.IsNullOrWhiteSpace(suggestion.Summary))
+                    b.AppendLine("Résumé : " + FrenchNarrativePolicy.KeepFrench(suggestion.Summary,
+                        "Résumé écarté car il n’était pas entièrement en français."));
+                AppendFrenchList(b, "Faits retenus", suggestion.KeyFindings);
+                AppendFrenchList(b, "Explications bénignes possibles", suggestion.BenignExplanations);
+                AppendFrenchList(b, "Hypothèses à vérifier", suggestion.ThreatHypotheses);
+                AppendFrenchList(b, "Incertitudes", suggestion.Uncertainties);
+                b.AppendLine("Justification : " + FrenchNarrativePolicy.KeepFrench(suggestion.Rationale,
+                    "Justification écartée car elle n’était pas entièrement en français."));
                 if (!string.IsNullOrWhiteSpace(suggestion.CapabilityGap))
-                    b.AppendLine($"Capacité manquante : {suggestion.CapabilityGap}");
-                if (!string.IsNullOrWhiteSpace(suggestion.PlaybookDraft))
-                    b.AppendLine($"Brouillon de procédure (texte inerte, jamais exécuté) :\n{suggestion.PlaybookDraft}");
+                    b.AppendLine("Limite de capacité : " + FrenchNarrativePolicy.KeepFrench(suggestion.CapabilityGap,
+                        "Description écartée car elle n’était pas entièrement en français."));
             }
         }
-        b.AppendLine("Signaux :");
-        foreach (var signal in report.Signals)
-            b.AppendLine($"- {signal.SourceDaemon}/{signal.MessageType}, niveau {signal.Severity}, motif {signal.ReasonCode ?? "non précisé"}, preuves {string.Join(",", signal.EvidenceRefs)}");
+        var evidenceRefs = report.Decision.EvidenceRefs.Concat(report.Signals.SelectMany(x => x.EvidenceRefs))
+            .Distinct(StringComparer.Ordinal).ToArray();
+        if (!string.IsNullOrWhiteSpace(report.Decision.CorrelationId) || evidenceRefs.Length > 0)
+        {
+            b.AppendLine();
+            b.AppendLine("ANNEXE — RÉFÉRENCES DE DIAGNOSTIC");
+            b.AppendLine("Ces identifiants servent à retrouver les événements dans les journaux techniques.");
+            if (!string.IsNullOrWhiteSpace(report.Decision.CorrelationId))
+                b.AppendLine("Identifiant du dossier : " + report.Decision.CorrelationId);
+            if (evidenceRefs.Length > 0) b.AppendLine(string.Join(", ", evidenceRefs));
+        }
         return b.ToString();
+    }
+
+    private static void AppendFrenchList(StringBuilder output, string title, IReadOnlyList<string> items)
+    {
+        if (items.Count == 0) return;
+        output.AppendLine(title + " :");
+        foreach (var item in items.Take(8))
+            output.AppendLine("- " + FrenchNarrativePolicy.KeepFrench(item,
+                "Élément écarté car il n’était pas entièrement en français."));
     }
 }
