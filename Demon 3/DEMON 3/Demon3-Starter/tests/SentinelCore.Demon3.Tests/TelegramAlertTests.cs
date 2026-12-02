@@ -185,6 +185,45 @@ public sealed class TelegramAlertTests
         Assert.False(notifier.QueueIfImportant(report));
     }
 
+    [Fact]
+    public async Task NotifierQueuesIdentityLockReportsAndDeliversUrgentSecurityAlerts()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "SentinelCore-TelegramUrgent-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            var settingsStore = new TelegramAlertSettingsStore(Path.Combine(folder, "telegram.dpapi"));
+            Assert.True(settingsStore.Save(new TelegramAlertSettings(true, ChatId, Token)));
+
+            var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handler = new CallbackHandler(async (request, token) =>
+            {
+                var body = await request.Content!.ReadAsStringAsync(token);
+                received.TrySetResult(body);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("""{"ok":true,"result":{}}""") };
+            });
+            using var http = new HttpClient(handler);
+            var notifier = new TelegramReportNotifier(new RiskReportStore(folder), settingsStore,
+                new TelegramBotApiClient(http), outbox: new TelegramAlertOutboxStore(Path.Combine(folder, "outbox.json")));
+
+            var lockDecision = CreateDecision("telegram-lock", RiskLevel.ELEVATED) with { ReasonCodes = ["IDENTITY_LOCK_TRIGGERED"] };
+            var lockReport = new RiskReport(Guid.NewGuid(), DateTimeOffset.UtcNow, lockDecision, [],
+                new DecisionComparison("FIRST", null, null, "test"));
+            Assert.True(notifier.QueueIfImportant(lockReport));
+
+            Assert.True(notifier.QueueSecurityAlert("SENTINELCORE — VERROUILLAGE TEST"));
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var worker = notifier.RunAsync(stop.Token);
+            var body = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains("VERROUILLAGE TEST", body, StringComparison.Ordinal);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     private static RiskDecision CreateDecision(string correlation, RiskLevel risk)
         => new(correlation, risk, DecisionKind.MONITOR, ProposedAction.NONE, "Résumé de test",
             [], [], false, true, DateTimeOffset.UtcNow);

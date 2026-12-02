@@ -193,6 +193,35 @@ public sealed class EnvelopeValidatorTests
             Assert.NotNull(result.Advice);
     }
 
+    [Fact]
+    public async Task OllamaRejectsEnglishNarrativeInsteadOfPuttingItInTheReport()
+    {
+        var adviceJson = JsonSerializer.Serialize(new
+        {
+            riskBand = "HIGH", confidence = 0.9, assessment = "The system detected a suspicious file.",
+            keyFindings = new[] { "A suspicious file was detected." }, benignExplanations = Array.Empty<string>(),
+            threatHypotheses = Array.Empty<string>(), uncertainties = Array.Empty<string>(),
+            summary = "The threat is high.", requestedContext = Array.Empty<string>(),
+            suggestedMeasure = "CONTINUE_MONITORING", rationale = "The evidence is incomplete.",
+            evidenceRefs = new[] { "D2-ENGLISH-TEST" }, capabilityGap = "", playbookDraft = ""
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var responseJson = JsonSerializer.Serialize(new
+        {
+            model = "test-model", done = true, message = new { role = "assistant", content = adviceJson }
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        using var http = new HttpClient(new StaticResponseHandler(HttpStatusCode.OK, responseJson));
+        var advisor = new OllamaAmbiguousCaseAdvisor(http, new OllamaAdvisorOptions(
+            new Uri("http://127.0.0.1:11434/"), "test-model", TimeSpan.FromSeconds(2), ContextWindow: 512));
+        var input = new AmbiguousSecurityCase("D3-AI-LANGUAGE-TEST",
+            [new("ThreatMonitor", "THREAT_FINDING", "HIGH", 0.8, "Constat de test", ["D2-ENGLISH-TEST"])], []);
+
+        var result = await advisor.AnalyzeAsync(input);
+
+        Assert.Equal(AdvisorStatus.InvalidResponse, result.Status);
+        Assert.Equal("OLLAMA_NON_FRENCH_NARRATIVE", result.ErrorCode);
+        Assert.Null(result.Advice);
+    }
+
     [Theory]
     [InlineData("A critical system component is missing.")]
     [InlineData("Un composant système critique est manquant.")]
@@ -296,7 +325,7 @@ public sealed class EnvelopeValidatorTests
         Assert.Equal(AdvisorStatus.Advised, result.Status);
         using var request = JsonDocument.Parse(handler.RequestBody!);
         var root = request.RootElement;
-        Assert.Equal("5m", root.GetProperty("keep_alive").GetString());
+        Assert.Equal("1m", root.GetProperty("keep_alive").GetString());
         var options = root.GetProperty("options");
         Assert.Equal(3072, options.GetProperty("num_ctx").GetInt32());
         Assert.Equal(1800, options.GetProperty("num_predict").GetInt32());
@@ -580,7 +609,7 @@ public sealed class EnvelopeValidatorTests
         Assert.Equal(RiskLevel.CRITICAL, decision.Risk);
         Assert.Equal(DecisionKind.CONTAINMENT_REVIEW, decision.Decision);
         Assert.True(decision.RequiresHumanApproval);
-        Assert.True(decision.SimulationOnly);
+        Assert.False(decision.SimulationOnly);
     }
 
     [Fact]
@@ -589,7 +618,116 @@ public sealed class EnvelopeValidatorTests
         var decision = new RiskDecisionEngine().Evaluate("case-d1-only",
             [new("HumanBehaviorMonitor", "BEHAVIOR_DEVIATION", "HIGH", 0.9, "BEHAVIOR_DIVERGENCE_OVER_60", [], Now)]);
         Assert.False(new[] { ProposedAction.ISOLATE_FILE_REVIEW, ProposedAction.RUN_DEFENDER_SCAN }.Contains(decision.ProposedAction));
-        Assert.True(decision.SimulationOnly);
+        Assert.False(decision.SimulationOnly);
+        Assert.Equal(RiskLevel.GUARDED, decision.Risk);
+        Assert.Equal(DecisionKind.MONITOR, decision.Decision);
+    }
+
+    [Fact]
+    public void VisualNonMatchAndTelemetryGapDoNotCreateAnElevatedThreat()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var signals = new DecisionEvidence[]
+        {
+            new("ThreatMonitor", "TELEMETRY_GAP", "UNKNOWN", null, "TELEMETRY_GAP", [], now),
+            new("HumanBehaviorMonitor", "VISUAL_IDENTITY_RESPONSE", "UNKNOWN", null,
+                "NO_PROFILE_OVER_CALIBRATED_THRESHOLD", [], now)
+        };
+
+        var decision = new RiskDecisionEngine().Evaluate("uncertain-context-only", signals);
+
+        Assert.Equal(RiskLevel.UNKNOWN, decision.Risk);
+        Assert.Equal(DecisionKind.SAFE_DEGRADED, decision.Decision);
+        Assert.Equal(ProposedAction.NONE, decision.ProposedAction);
+        Assert.False(decision.SimulationOnly);
+    }
+
+    [Fact]
+    public void OllamaCannotRaiseUnknownTelemetryGapToHighWithoutStrongTechnicalFinding()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var signals = new DecisionEvidence[]
+        {
+            new("ThreatMonitor", "TELEMETRY_GAP", "UNKNOWN", null, "TELEMETRY_GAP", [], now),
+            new("HumanBehaviorMonitor", "VISUAL_IDENTITY_RESPONSE", "UNKNOWN", null,
+                "NO_PROFILE_OVER_CALIBRATED_THRESHOLD", [], now)
+        };
+        var engine = new RiskDecisionEngine();
+        var fallback = engine.Evaluate("ai-gap-cap", signals);
+        var advice = new RiskAdvice(AdviceRiskBand.HIGH, 0.95, "Risque de compromission.", [], [], [], [], [],
+            SuggestedMeasure.CONTINUE_MONITORING, "Données manquantes.", []);
+
+        var decision = Demon3Host.CreateDecisionFromAdvice("ai-gap-cap", advice, signals, fallback);
+
+        Assert.Equal(RiskLevel.UNKNOWN, decision.Risk);
+        Assert.Equal(DecisionKind.SAFE_DEGRADED, decision.Decision);
+        Assert.Equal(ProposedAction.NONE, decision.ProposedAction);
+        Assert.Contains("AI_RISK_CAPPED_WITHOUT_STRONG_TECHNICAL_FINDING", decision.ReasonCodes);
+        Assert.Contains("aucun constat technique fort", decision.Explanation, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RiskPdfExplainsTelemetryAndActionWithoutCallingAnObservationSimulation()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var signals = new DecisionEvidence[]
+        {
+            new("ThreatMonitor", "TELEMETRY_GAP", "UNKNOWN", null, "TELEMETRY_GAP", [], now),
+            new("HumanBehaviorMonitor", "VISUAL_IDENTITY_RESPONSE", "UNKNOWN", null,
+                "NO_PROFILE_OVER_CALIBRATED_THRESHOLD", [], now)
+        };
+        var decision = new RiskDecisionEngine().Evaluate("readable-report", signals);
+        var englishAdvice = new RiskAdvice(AdviceRiskBand.HIGH, 0.95,
+            "The system detected a suspicious file.", ["A suspicious file was detected."], [], [], [], [],
+            SuggestedMeasure.CONTINUE_MONITORING, "The evidence is incomplete.", [], "The threat is high.");
+        var report = new RiskReport(Guid.NewGuid(), now, decision, signals,
+            new DecisionComparison("FIRST", null, null, "Aucune décision précédente."),
+            new AdvisorOutcome(AdvisorStatus.Advised, englishAdvice, "test-model", null, now));
+        var pdf = Encoding.Latin1.GetString(RiskReportPdfWriter.Create(report, null));
+        Assert.Contains("RAPPORT D'ANALYSE DE SÉCURITÉ", pdf, StringComparison.Ordinal);
+        Assert.Contains("2. CONSTATS OBSERVÉS", pdf, StringComparison.Ordinal);
+        Assert.Contains("perte partielle de", pdf, StringComparison.Ordinal);
+        Assert.Contains("télémétrie D2", pdf, StringComparison.Ordinal);
+        Assert.Contains("Aucune action système n'était prévue", pdf, StringComparison.Ordinal);
+        Assert.Contains("texte écarté car il n'était pas entièrement en français", pdf, StringComparison.Ordinal);
+        Assert.DoesNotContain("The system detected", pdf, StringComparison.Ordinal);
+        Assert.DoesNotContain("Mode simulation", pdf, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReadableTextReportUsesFrenchSectionsAndFiltersEnglishAdvisorProse()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-french-report-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var signals = new DecisionEvidence[]
+            {
+                new("ThreatMonitor", "TELEMETRY_GAP", "UNKNOWN", null, "TELEMETRY_GAP", [], now)
+            };
+            var decision = new RiskDecisionEngine().Evaluate("rapport-francais", signals);
+            var advice = new RiskAdvice(AdviceRiskBand.HIGH, 0.95,
+                "The system detected a suspicious file.", ["A suspicious file was detected."], [], [], [], [],
+                SuggestedMeasure.CONTINUE_MONITORING, "The evidence is incomplete.", [], "The threat is high.");
+            var outcome = new AdvisorOutcome(AdvisorStatus.Advised, advice, "test-model", null, now);
+            var store = new RiskReportStore(folder);
+
+            await store.SaveAsync(decision, signals, outcome);
+
+            var readable = File.ReadAllText(Assert.Single(Directory.GetFiles(folder, "*.txt")));
+            Assert.Contains("1. SYNTHÈSE", readable, StringComparison.Ordinal);
+            Assert.Contains("2. CONSTATS OBSERVÉS", readable, StringComparison.Ordinal);
+            Assert.Contains("3. DÉCISION ET ACTION", readable, StringComparison.Ordinal);
+            Assert.Contains("4. ANALYSE AUTOMATIQUE", readable, StringComparison.Ordinal);
+            Assert.Contains("texte écarté car il n’était pas entièrement en français", readable, StringComparison.Ordinal);
+            Assert.DoesNotContain("The system detected", readable, StringComparison.Ordinal);
+            Assert.DoesNotContain("Decision :", readable, StringComparison.Ordinal);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
     }
 
     [Fact]
@@ -708,9 +846,15 @@ public sealed class EnvelopeValidatorTests
         var engine = new RiskDecisionEngine();
         var signals = new[] { new DecisionEvidence("ThreatMonitor", "THREAT_FINDING", "HIGH", 0.9, "SUSPICIOUS_CHAIN", ["D2-E1"], DateTimeOffset.UtcNow) };
         var high = engine.Evaluate("scan-case", signals);
+        Assert.False(high.SimulationOnly);
         var scan = await catalog.ExecuteAsync(high, signals);
         Assert.Equal(ActionExecutionStatus.SIMULATED, scan.Status);
         Assert.True(scan.SimulationOnly);
+
+        var contextRequest = await catalog.ExecuteAsync(high with { ProposedAction = ProposedAction.REQUEST_D1_VISUAL_CHECK }, signals);
+        Assert.Equal(ActionExecutionStatus.NOT_REQUIRED, contextRequest.Status);
+        Assert.False(contextRequest.SimulationOnly);
+        Assert.Contains("ne lance aucun scan", contextRequest.Explanation, StringComparison.Ordinal);
 
         var criticalSignals = new[] { new DecisionEvidence("ThreatMonitor", "THREAT_FINDING", "CRITICAL", 0.99, "EXFILTRATION", ["D2-E2"], DateTimeOffset.UtcNow) };
         var critical = engine.Evaluate("containment-case", criticalSignals);
@@ -719,12 +863,13 @@ public sealed class EnvelopeValidatorTests
 
         var runner = new RecordingDefenderRunner();
         var enabled = new ActionCatalog(ActionCatalogMode.DefenderQuickScanEnabled, runner);
-        var denied = await enabled.ExecuteAsync(high, signals);
-        Assert.Equal(ActionExecutionStatus.BLOCKED_POLICY, denied.Status);
-        Assert.Equal(0, runner.CallCount);
-        var allowed = await enabled.ExecuteAsync(high with { CorrelationId = "scan-approved" }, signals, ownerApproved: true);
-        Assert.Equal(ActionExecutionStatus.COMPLETED, allowed.Status);
+        Assert.False(high.RequiresHumanApproval);
+        var automatic = await enabled.ExecuteAsync(high, signals);
+        Assert.Equal(ActionExecutionStatus.COMPLETED, automatic.Status);
         Assert.Equal(1, runner.CallCount);
+        var second = await enabled.ExecuteAsync(high with { CorrelationId = "scan-second-case" }, signals);
+        Assert.Equal(ActionExecutionStatus.COMPLETED, second.Status);
+        Assert.Equal(2, runner.CallCount);
     }
 
     private sealed class RecordingDefenderRunner : IDefenderQuickScanRunner
@@ -1375,16 +1520,16 @@ public sealed class EnvelopeValidatorTests
 
             Assert.NotNull(final);
             Assert.Equal(2, advisor.CallCount);
-            Assert.Equal(RiskLevel.LOW, final!.Decision.Risk);
-            Assert.Equal(DecisionKind.MONITOR, final.Decision.Decision);
+            Assert.Equal(RiskLevel.UNKNOWN, final!.Decision.Risk);
+            Assert.Equal(DecisionKind.SAFE_DEGRADED, final.Decision.Decision);
             Assert.Contains("Analyse Ollama", final.Decision.Explanation, StringComparison.Ordinal);
-            Assert.Equal("CHANGED", final.Comparison.Result);
+            Assert.Equal("UNCHANGED", final.Comparison.Result);
             Assert.Equal(RiskLevel.UNKNOWN, final.Comparison.PreviousRisk);
             var readableFinal = Directory.GetFiles(reportFolder, "*.txt")
-                .Select(File.ReadAllText).FirstOrDefault(x => x.Contains("Évaluation IA retenue", StringComparison.Ordinal));
+                .Select(File.ReadAllText).FirstOrDefault(x => x.Contains("État : analyse reçue", StringComparison.Ordinal));
             Assert.NotNull(readableFinal);
-            Assert.Contains("Fait reformulé par l’IA", readableFinal, StringComparison.Ordinal);
-            Assert.Contains("durée 1234 ms", readableFinal, StringComparison.Ordinal);
+            Assert.Contains("Cet avis aide à comprendre les signaux", readableFinal, StringComparison.Ordinal);
+            Assert.Contains("Durée de l’analyse : 1234 ms", readableFinal, StringComparison.Ordinal);
             var learnedContext = Assert.Single(advisor.ReceivedCases[1].Signals, x => x.MessageType == "CONTEXT_RESPONSE");
             Assert.Contains("foregroundApp=IDE.exe", learnedContext.Facts!);
             Assert.Contains("seenInLearnedHistory=yes", learnedContext.Facts!);
@@ -1402,7 +1547,7 @@ public sealed class EnvelopeValidatorTests
     }
 
     [Fact]
-    public async Task EnabledDefenderScanRequiresFreshD1MasterPasswordApproval()
+    public async Task EnabledDefenderScanRunsAutomaticallyForHighTechnicalFinding()
     {
         if (!OperatingSystem.IsWindows()) return;
         var reportFolder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-owner-approval-" + Guid.NewGuid().ToString("N"));
@@ -1432,24 +1577,6 @@ public sealed class EnvelopeValidatorTests
                 [new DetectionFact("test", "synthetic")], ["D2-APPROVAL-EVIDENCE"], [], now.AddMinutes(2));
             await d2.PublishAsync(InterDaemonEnvelopeFactory.ForFinding(finding, now), stop.Token);
 
-            D1Envelope? approval = null;
-            while (approval is null)
-            {
-                var message = await d1Messages.Reader.ReadAsync(stop.Token);
-                if (message.MessageType == "MASTER_AUTH_REQUIRED") approval = message;
-            }
-            var challengeId = approval.Payload.GetProperty("challengeId").GetString();
-            var actionId = approval.Payload.GetProperty("actionId").GetString();
-            var deadline = approval.Payload.GetProperty("deadlineUtc").GetDateTimeOffset();
-            Assert.Equal("RUN_DEFENDER_SCAN", actionId);
-            Assert.True(deadline > DateTimeOffset.UtcNow);
-
-            await d1.SendAsync("MASTER_AUTH_RESULT", correlationId, new
-            {
-                challengeId, actionId, approved = true, verifiedAtUtc = DateTimeOffset.UtcNow,
-                reasonCode = "OWNER_MASTER_PASSWORD_CONFIRMED"
-            }, DateTimeOffset.UtcNow.AddSeconds(10), stop.Token);
-
             RiskReport? completed = null;
             var reportDeadline = DateTimeOffset.UtcNow.AddSeconds(4);
             while (DateTimeOffset.UtcNow < reportDeadline)
@@ -1464,6 +1591,9 @@ public sealed class EnvelopeValidatorTests
             Assert.False(completed!.ActionResult!.SimulationOnly);
             Assert.Equal("RUN_DEFENDER_QUICK_SCAN", completed.ActionResult.ActionId);
             Assert.Equal("OLLAMA_IO_FAILURE", completed.AiAdvice?.ErrorCode);
+            var d1MessagesSeen = new List<D1Envelope>();
+            while (d1Messages.Reader.TryRead(out var d1Message)) d1MessagesSeen.Add(d1Message);
+            Assert.DoesNotContain(d1MessagesSeen, message => message.MessageType == "MASTER_AUTH_REQUIRED");
         }
         finally
         {
@@ -1690,7 +1820,7 @@ public sealed class EnvelopeValidatorTests
             var pdf = Encoding.Latin1.GetString(bytes);
 
             Assert.StartsWith("%PDF-1.4", pdf, StringComparison.Ordinal);
-            Assert.Contains("SENTINELCORE - RAPPORT DE RISQUE", pdf, StringComparison.Ordinal);
+            Assert.Contains("SENTINELCORE - RAPPORT DE SÉCURITÉ", pdf, StringComparison.Ordinal);
             Assert.Contains("%%EOF", pdf, StringComparison.Ordinal);
             var startXrefMarker = pdf.LastIndexOf("startxref\n", StringComparison.Ordinal);
             Assert.True(startXrefMarker >= 0);
@@ -1720,6 +1850,229 @@ public sealed class EnvelopeValidatorTests
         {
             if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
             if (Directory.Exists(exportFolder)) Directory.Delete(exportFolder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task HighIdentityDoubtWithHighD2FindingTriggersAndCompletesIdentityLockScreen()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var reportFolder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-id-lock-" + Guid.NewGuid().ToString("N"));
+        var pipeName = SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer.PipeName + ".id-lock-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        Task? hostTask = null;
+        try
+        {
+            await using var d3Bus = new SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer(pipeName: pipeName);
+            var reports = new RiskReportStore(reportFolder);
+            var securityAlerts = new List<string>();
+            var host = new Demon3Host(d3Bus, new RiskDecisionEngine(), reports,
+                new ImmediateUnavailableAdvisor(), new ActionCatalog());
+            host.SecurityAlertRaised += alert => securityAlerts.Add(alert);
+            hostTask = host.RunAsync(stop.Token);
+
+            var d1Messages = Channel.CreateUnbounded<D1Envelope>();
+            await using var d1 = new D1PipeClient(pipeName, allowIsolatedTestPipe: true);
+            d1.MessageReceived += (_, message) => d1Messages.Writer.TryWrite(message);
+            await d1.ConnectAndHandshakeAsync(stop.Token);
+            await using var d2 = new NamedPipeInterDaemonBus(pipeName);
+            var now = DateTimeOffset.UtcNow;
+            const string correlationId = "D3-IDENTITY-LOCK-001";
+
+            await d1.SendAsync("BEHAVIOR_DEVIATION", correlationId, new
+            {
+                profileId = "PROFIL_1",
+                observedAtUtc = now,
+                ageSeconds = 1,
+                divergenceScore = 0.88,
+                classification = "DIFFERENT",
+                reasonCode = "BEHAVIOR_DIFFERENT",
+                syntheticInputDetected = true
+            }, now.AddMinutes(2), stop.Token);
+
+            var finding = new ThreatFinding("FINDING-ID-LOCK", correlationId, "high_test_rule", 1,
+                ThreatSeverity.high, 0.95, now, now, "Real high finding coupled with behavior deviation.",
+                [new DetectionFact("processName", "powershell.exe")], ["D2-LOCK-EVIDENCE"], [], now.AddMinutes(2));
+            await d2.PublishAsync(InterDaemonEnvelopeFactory.ForFinding(finding, now), stop.Token);
+
+            D1Envelope? lockRequest = null;
+            var lockDeadline = DateTimeOffset.UtcNow.AddSeconds(6);
+            while (lockRequest is null && DateTimeOffset.UtcNow < lockDeadline)
+            {
+                var message = await d1Messages.Reader.ReadAsync(stop.Token);
+                if (message.MessageType == "MASTER_AUTH_REQUIRED"
+                    && message.Payload.TryGetProperty("actionId", out var a)
+                    && a.GetString() == "IDENTITY_LOCK_SCREEN")
+                    lockRequest = message;
+            }
+            Assert.NotNull(lockRequest);
+            var challengeId = lockRequest!.Payload.GetProperty("challengeId").GetString();
+            Assert.True(lockRequest.Payload.GetProperty("deadlineUtc").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(5));
+
+            await d1.SendAsync("MASTER_AUTH_RESULT", correlationId, new
+            {
+                challengeId, actionId = "IDENTITY_LOCK_SCREEN", approved = true,
+                verifiedAtUtc = DateTimeOffset.UtcNow, reasonCode = "IDENTITY_LOCK_OWNER_CONFIRMED"
+            }, DateTimeOffset.UtcNow.AddSeconds(10), stop.Token);
+
+            RiskReport? verifiedReport = null;
+            var reportDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (DateTimeOffset.UtcNow < reportDeadline)
+            {
+                verifiedReport = (await reports.ReadRecentAsync(20, stop.Token))
+                    .FirstOrDefault(x => x.Decision.CorrelationId == correlationId
+                        && x.Decision.ReasonCodes.Contains("IDENTITY_LOCK_VERIFIED", StringComparer.Ordinal));
+                if (verifiedReport is not null) break;
+                await Task.Delay(40, stop.Token);
+            }
+
+            Assert.NotNull(verifiedReport);
+            Assert.Contains("IDENTITY_LOCK_TRIGGERED", verifiedReport!.Decision.ReasonCodes);
+            Assert.Contains("IDENTITY_LOCK_VERIFIED", verifiedReport.Decision.ReasonCodes);
+            Assert.Contains(securityAlerts, a => a.Contains("VERROUILLAGE", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(securityAlerts, a => a.Contains("DÉVERROUILLÉ", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            stop.Cancel();
+            if (hostTask is not null)
+            {
+                try { await hostTask; }
+                catch (OperationCanceledException) { }
+            }
+            if (Directory.Exists(reportFolder)) Directory.Delete(reportFolder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task BehaviorDeviationWithoutHighD2FindingDoesNotTriggerIdentityLockScreen()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var reportFolder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-no-lock-" + Guid.NewGuid().ToString("N"));
+        var pipeName = SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer.PipeName + ".no-lock-" + Guid.NewGuid().ToString("N");
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        Task? hostTask = null;
+        try
+        {
+            await using var d3Bus = new SentinelCore.Demon3.Core.Transport.NamedPipeInterDaemonServer(pipeName: pipeName);
+            var reports = new RiskReportStore(reportFolder);
+            var host = new Demon3Host(d3Bus, new RiskDecisionEngine(), reports,
+                new ImmediateUnavailableAdvisor(), new ActionCatalog());
+            hostTask = host.RunAsync(stop.Token);
+
+            var d1Messages = Channel.CreateUnbounded<D1Envelope>();
+            await using var d1 = new D1PipeClient(pipeName, allowIsolatedTestPipe: true);
+            d1.MessageReceived += (_, message) => d1Messages.Writer.TryWrite(message);
+            await d1.ConnectAndHandshakeAsync(stop.Token);
+            var now = DateTimeOffset.UtcNow;
+
+            await d1.SendAsync("BEHAVIOR_DEVIATION", "D3-NO-LOCK-ONLY-D1", new
+            {
+                profileId = "PROFIL_1",
+                observedAtUtc = now,
+                ageSeconds = 1,
+                divergenceScore = 0.92,
+                classification = "DIFFERENT",
+                reasonCode = "BEHAVIOR_DIFFERENT",
+                syntheticInputDetected = true
+            }, now.AddMinutes(2), stop.Token);
+
+            await Task.Delay(500, stop.Token);
+            while (d1Messages.Reader.TryRead(out var msg))
+            {
+                Assert.False(msg.MessageType == "MASTER_AUTH_REQUIRED"
+                    && msg.Payload.TryGetProperty("actionId", out var a)
+                    && a.GetString() == "IDENTITY_LOCK_SCREEN");
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            if (hostTask is not null)
+            {
+                try { await hostTask; }
+                catch (OperationCanceledException) { }
+            }
+            if (Directory.Exists(reportFolder)) Directory.Delete(reportFolder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task HybridAdvisorPrefersPrimaryAndFallsBackToSecondaryWhenPrimaryFails()
+    {
+        var sampleCase = new AmbiguousSecurityCase("hybrid-test-1",
+            [new SecuritySignalSummary("ThreatMonitor", "THREAT_FINDING", "HIGH", 0.9, "Processus suspect détecté.", ["ev-1"], ["suspectProcesses=powershell.exe"], Now)],
+            [], null, 1);
+
+        var primaryOk = new FixedOutcomeAdvisor(new AdvisorOutcome(AdvisorStatus.Advised,
+            new RiskAdvice(AdviceRiskBand.HIGH, 0.92, "Analyse Gemini validée.", ["Processus powershell.exe."], [], ["Exécution suspecte."], [], [],
+                SuggestedMeasure.RUN_DEFENDER_QUICK_SCAN, "Corrélation technique élevée.", ["ev-1"], "Risque élevé via Gemini."),
+            GeminiAmbiguousCaseAdvisor.DefaultModel, null, Now));
+        var secondaryOk = new FixedOutcomeAdvisor(new AdvisorOutcome(AdvisorStatus.Advised,
+            new RiskAdvice(AdviceRiskBand.HIGH, 0.85, "Analyse Ollama validée.", ["Processus powershell.exe."], [], ["Exécution suspecte."], [], [],
+                SuggestedMeasure.RUN_DEFENDER_QUICK_SCAN, "Analyse de repli Ollama.", ["ev-1"], "Risque élevé via Ollama."),
+            "gemma3:1b", null, Now));
+
+        var hybrid1 = new HybridAmbiguousCaseAdvisor(primaryOk, secondaryOk);
+        var res1 = await hybrid1.AnalyzeAsync(sampleCase);
+        Assert.Equal(AdvisorStatus.Advised, res1.Status);
+        Assert.Equal(GeminiAmbiguousCaseAdvisor.DefaultModel, res1.Model);
+        Assert.Equal(1, primaryOk.CallCount);
+        Assert.Equal(0, secondaryOk.CallCount);
+
+        var primaryFail = new FixedOutcomeAdvisor(AdvisorOutcome.Failure(AdvisorStatus.Unavailable, GeminiAmbiguousCaseAdvisor.DefaultModel, "GEMINI_UNAVAILABLE"));
+        var hybrid2 = new HybridAmbiguousCaseAdvisor(primaryFail, secondaryOk);
+        var res2 = await hybrid2.AnalyzeAsync(sampleCase);
+        Assert.Equal(AdvisorStatus.Advised, res2.Status);
+        Assert.Equal("gemma3:1b", res2.Model);
+        Assert.Equal(1, primaryFail.CallCount);
+        Assert.Equal(1, secondaryOk.CallCount);
+    }
+
+    [Fact]
+    public async Task ReportIncludesSuspectProcessesLaunchTimeAndProfileInPdfAndText()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "SentinelCore-D3-meta-report-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var launchedUtc = new DateTimeOffset(2026, 12, 2, 1, 5, 30, TimeSpan.Zero);
+            var signals = new DecisionEvidence[]
+            {
+                new("ThreatMonitor", "THREAT_FINDING", "HIGH", 0.94, "powershell_script_indicators",
+                    ["ev-ps-1"], launchedUtc, false, "Script suspect.",
+                    ["suspectProcesses=powershell.exe", "parentProcesses=cmd.exe", $"launchedAtUtc={launchedUtc:O}"]),
+                new("HumanBehaviorMonitor", "BEHAVIOR_DEVIATION", "HIGH", 0.88, "TYPING_BURST_ULTRA_FAST",
+                    [], launchedUtc.AddSeconds(2), false, "Frappe rapide.",
+                    ["profileId=PROFIL_2", "behaviorAssessment=BEHAVIOR_DIFFERENT"])
+            };
+            var decision = new RiskDecisionEngine().Evaluate("meta-report-case", signals);
+            var store = new RiskReportStore(folder);
+            var report = await store.SaveAsync(decision, signals);
+            var readable = File.ReadAllText(Assert.Single(Directory.GetFiles(folder, "*.txt")));
+            Assert.Contains("Processus suspect(s) : powershell.exe", readable, StringComparison.Ordinal);
+            Assert.Contains("Processus parent(s) : cmd.exe", readable, StringComparison.Ordinal);
+            Assert.Contains("Profil opérateur concerné : PROFIL_2", readable, StringComparison.Ordinal);
+            Assert.Contains(launchedUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture), readable, StringComparison.Ordinal);
+
+            var pdf = Encoding.Latin1.GetString(RiskReportPdfWriter.Create(report, null));
+            Assert.Contains("powershell.exe", pdf, StringComparison.Ordinal);
+            Assert.Contains("PROFIL_2", pdf, StringComparison.Ordinal);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private sealed class FixedOutcomeAdvisor(AdvisorOutcome outcome) : IAmbiguousCaseAdvisor
+    {
+        public int CallCount { get; private set; }
+        public string Model => outcome.Model;
+        public Task<AdvisorOutcome> AnalyzeAsync(AmbiguousSecurityCase securityCase, CancellationToken cancellationToken = default)
+        {
+            CallCount++;
+            return Task.FromResult(outcome);
         }
     }
 

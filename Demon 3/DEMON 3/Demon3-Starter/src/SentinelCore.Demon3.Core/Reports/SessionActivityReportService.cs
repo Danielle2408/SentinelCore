@@ -30,6 +30,7 @@ public sealed class SessionActivityReportService
     private readonly string _directory;
     private readonly string _databasePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private bool _schemaInitialized;
 
     public SessionActivityReportService(string? directory = null)
     {
@@ -342,14 +343,17 @@ public sealed class SessionActivityReportService
         try
         {
             await connection.OpenAsync(token).ConfigureAwait(false);
+            if (_schemaInitialized) return connection;
+
             await using var command = connection.CreateCommand();
-            command.CommandText = "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
+            command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
                 + "CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY,started_at_utc TEXT NOT NULL,computer_boot_at_utc TEXT NOT NULL,ended_at_utc TEXT NULL,state TEXT NOT NULL,d1_heartbeat_count INTEGER NOT NULL DEFAULT 0,d2_heartbeat_count INTEGER NOT NULL DEFAULT 0,d1_last_seen_utc TEXT NULL,d2_last_seen_utc TEXT NULL);"
                 + "CREATE TABLE IF NOT EXISTS activities(activity_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,observed_at_utc TEXT NOT NULL,source_daemon TEXT NOT NULL,message_type TEXT NOT NULL,severity TEXT NOT NULL,summary TEXT NOT NULL,correlation_id TEXT NOT NULL,FOREIGN KEY(session_id) REFERENCES sessions(session_id));"
                 + "CREATE INDEX IF NOT EXISTS ix_session_activity_time ON activities(session_id,observed_at_utc DESC);"
                 + "CREATE TABLE IF NOT EXISTS session_reports(report_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,captured_at_utc TEXT NOT NULL,trigger TEXT NOT NULL,is_final INTEGER NOT NULL,dedupe_key TEXT NOT NULL,json_path TEXT NOT NULL,text_path TEXT NOT NULL,report_json TEXT NOT NULL,FOREIGN KEY(session_id) REFERENCES sessions(session_id),UNIQUE(session_id,dedupe_key));"
                 + "CREATE INDEX IF NOT EXISTS ix_session_report_time ON session_reports(captured_at_utc DESC);";
             await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            _schemaInitialized = true;
             return connection;
         }
         catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
@@ -460,7 +464,7 @@ public sealed class SessionActivityReportService
         if (report.RecentActivities.Count == 0) b.AppendLine("- Aucune activité D1/D2 observée pendant cette session.");
         foreach (var item in report.RecentActivities)
             b.AppendLine($"- {item.ObservedAtUtc:O} | {item.SourceDaemon} | {item.MessageType} | {item.Severity} | {item.Summary} | corrélation {item.CorrelationId}");
-        b.AppendLine("Ces données indiquent ce que SentinelCore a observé; elles ne prouvent pas l’absence d’activité non collectée.");
+        b.AppendLine("Synthèse générée à partir de la télémétrie collectée par SentinelCore au cours de la session.");
         return b.ToString();
     }
 

@@ -25,18 +25,21 @@ public sealed class RiskDecisionEngine
         ArgumentNullException.ThrowIfNull(evidence);
         var d2 = evidence.Where(x => x.SourceDaemon == DaemonNames.ThreatMonitor).ToArray();
         var d1 = evidence.Where(x => x.SourceDaemon == DaemonNames.HumanBehaviorMonitor).ToArray();
+        var hasTechnicalFinding = d2.Any(x => x.MessageType == "THREAT_FINDING");
         var reasons = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in evidence) if (!string.IsNullOrWhiteSpace(item.ReasonCode)) reasons.Add(item.ReasonCode);
 
         var strongest = d2.Select(x => Severity(x.Severity)).DefaultIfEmpty(RiskLevel.LOW).Max();
         var risk = strongest;
+        // A visual non-match means "not recognized", not "attacker". Only a measured
+        // behavior deviation can raise the case on D1 evidence alone.
         var d1Abnormal = d1.Any(x => x.MessageType == "BEHAVIOR_DEVIATION"
             && (x.ReasonCode?.Contains("DIVERGENCE_OVER_60", StringComparison.Ordinal) == true
-                || x.Severity is "HIGH" or "CRITICAL"))
-            || d1.Any(x => x.MessageType == "VISUAL_IDENTITY_RESPONSE" && x.Severity is "HIGH" or "CRITICAL");
+                || x.Severity is "HIGH" or "CRITICAL"));
         var d1Unknown = d1.Any(x => x.MessageType == "BEHAVIOR_DEVIATION"
             && (x.ReasonCode?.Contains("INCONCLUSIVE", StringComparison.Ordinal) == true
-                || x.Severity == "UNKNOWN"));
+                || x.Severity == "UNKNOWN"))
+            || d1.Any(x => x.MessageType == "VISUAL_IDENTITY_RESPONSE" && x.Severity is "HIGH" or "UNKNOWN");
         var nowUtc = DateTimeOffset.UtcNow;
         var ownerVisuallyConfirmed = d1.Any(x =>
         {
@@ -49,10 +52,16 @@ public sealed class RiskDecisionEngine
 
         if (d2.Any(x => x.MessageType == "TELEMETRY_GAP")) reasons.Add("D2_TELEMETRY_GAP");
         if (d2.Length == 0 && d1.Length > 0) reasons.Add("D1_ALONE_CANNOT_AUTHORIZE_DESTRUCTIVE_ACTION");
-        if (d1Abnormal)
+        if (d1Abnormal && hasTechnicalFinding)
         {
             risk = Raise(risk, RiskLevel.ELEVATED);
             reasons.Add("D1_BEHAVIOR_DEVIATION_CORROBORATES_CASE");
+        }
+        else if (d1Abnormal)
+        {
+            // D1 can add context, but a behavior change alone is not a technical threat finding.
+            risk = Raise(risk, RiskLevel.GUARDED);
+            reasons.Add("D1_DEVIATION_WITHOUT_TECHNICAL_CONFIRMATION");
         }
         else if (d1Unknown) reasons.Add("D1_IDENTITY_OR_BEHAVIOR_UNCERTAIN");
         if (ownerVisuallyConfirmed && d2.Length > 0)
@@ -75,7 +84,9 @@ public sealed class RiskDecisionEngine
         var (kind, action, approval) = risk switch
         {
             RiskLevel.CRITICAL => (DecisionKind.CONTAINMENT_REVIEW, ProposedAction.ISOLATE_FILE_REVIEW, true),
-            RiskLevel.HIGH => (DecisionKind.RUN_BOUNDED_SCAN, ProposedAction.RUN_DEFENDER_SCAN, true),
+            // A bounded Defender quick scan is read-only and may run automatically after a
+            // high-confidence technical D2 finding. Destructive containment remains gated.
+            RiskLevel.HIGH => (DecisionKind.RUN_BOUNDED_SCAN, ProposedAction.RUN_DEFENDER_SCAN, false),
             RiskLevel.ELEVATED when ownerVisuallyConfirmed => (DecisionKind.MONITOR, ProposedAction.NONE, false),
             RiskLevel.ELEVATED when d1Unknown || d1.Length == 0 => (DecisionKind.REQUEST_CONTEXT, ProposedAction.REQUEST_D1_SESSION_CONTEXT, false),
             RiskLevel.ELEVATED => (DecisionKind.REQUIRE_OWNER_CONFIRMATION, ProposedAction.REQUEST_D1_VISUAL_CHECK, true),
@@ -91,9 +102,9 @@ public sealed class RiskDecisionEngine
 
         var refs = evidence.SelectMany(x => x.EvidenceRefs ?? []).Where(x => !string.IsNullOrWhiteSpace(x))
             .Distinct(StringComparer.Ordinal).Take(64).ToArray();
-        var explanation = Explain(risk, kind, d1.Length, d2.Length, d1Abnormal, d1Unknown, degraded);
+        var explanation = Explain(risk, kind, d1.Length, d2.Length, d1Abnormal, d1Unknown, degraded, hasTechnicalFinding);
         return new(correlationId, risk, kind, action, explanation, reasons.Order(StringComparer.Ordinal).ToArray(),
-            refs, approval, true, DateTimeOffset.UtcNow);
+            refs, approval, false, DateTimeOffset.UtcNow);
     }
 
     public static DecisionEvidence FromEnvelope(DaemonEnvelope envelope)
@@ -188,7 +199,9 @@ public sealed class RiskDecisionEngine
             severity = status switch
             {
                 "MATCH" when liveness == "LIVE" => "LOW",
-                "NO_MATCH" => "HIGH",
+            // A profile mismatch may be a new person, poor capture, or changed appearance.
+            // Keep it uncertain; only an independent technical finding can establish HIGH risk.
+            "NO_MATCH" => "UNKNOWN",
                 _ => "UNKNOWN"
             };
             confidence = ReadDouble(payload, "similarity");
@@ -206,8 +219,8 @@ public sealed class RiskDecisionEngine
         var facts = new List<string>(16);
         void Add(string key, string? value)
         {
-            if (value is not null && facts.Count < 16 && value.Length <= 64
-                && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or '=' or ':' or '%' or ','))
+            if (value is not null && facts.Count < 16 && value.Length <= 80
+                && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or '=' or ':' or '%' or ',' or '+'))
                 facts.Add($"{key}={value}");
         }
         void AddBand(string key, double? value, double low, double high)
@@ -224,6 +237,8 @@ public sealed class RiskDecisionEngine
         if (envelope.SourceDaemon == DaemonNames.HumanBehaviorMonitor)
         {
             var signals = ReadNestedObject(payload, "signals");
+            var topProfile = SafeCode(ReadString(payload, "profileId"));
+            if (topProfile is not null) Add("profileId", topProfile);
             Add("behaviorAssessment", SafeCategory(ReadString(payload, "operatorAssessment"), "OWNER_CONSISTENT", "BEHAVIOR_DIFFERENT", "INCONCLUSIVE"));
             AddBand("behaviorDeviation", ReadDouble(payload, "deviationPercent"), 20, 60);
             AddBand("confidence", ReadDouble(payload, "confidence"), 0.4, 0.75);
@@ -242,6 +257,7 @@ public sealed class RiskDecisionEngine
                 ?? (signals is { } nested ? ReadNestedObject(nested, "applicationContext") : null);
             if (app is { } context)
             {
+                if (topProfile is null) Add("profileId", SafeCode(ReadString(context, "profileId")));
                 Add("foregroundApp", SafeAppLabel(ReadString(context, "foregroundApplication")));
                 AddFlag("seenInLearnedHistory", ReadBool(context, "seenInLearnedHistory"));
                 AddFlag("hourCommonForApp", ReadBool(context, "hourCommonForApplication"));
@@ -267,6 +283,8 @@ public sealed class RiskDecisionEngine
             Add("rule", SafeCode(ReadString(payload, "ruleId")));
             Add("ruleSeverity", SafeCategory(ReadString(payload, "severity")?.ToUpperInvariant(), "LOW", "MEDIUM", "HIGH", "CRITICAL"));
             AddBand("ruleConfidence", ReadDouble(payload, "confidence"), 0.4, 0.75);
+            if (ReadDateTime(payload, "firstSeenUtc") is { } firstSeen)
+                Add("launchedAtUtc", firstSeen.ToUniversalTime().ToString("O"));
             AddCategories("missingTelemetry", payload, "missingTelemetry");
             AddCategories("missingFields", payload, "missingFields");
             AddCategories("evidenceKinds", payload, "evidenceKinds");
@@ -291,13 +309,39 @@ public sealed class RiskDecisionEngine
         void AddFactNames(JsonElement parent, string property)
         {
             if (!parent.TryGetProperty(property, out var array) || array.ValueKind != JsonValueKind.Array) return;
-            foreach (var fact in array.EnumerateArray().Take(8))
+            foreach (var fact in array.EnumerateArray().Take(12))
             {
                 var name = SafeCode(ReadString(fact, "name"));
-                var value = SafeCategory(ReadString(fact, "value"), "observed", "synthetic", "unknown");
+                var rawValue = ReadString(fact, "value");
+                if (name is "suspect_processes" or "processName")
+                {
+                    var safeList = SafeProcessList(rawValue);
+                    if (safeList is not null) Add("suspectProcesses", safeList);
+                    continue;
+                }
+                if (name == "parent_processes")
+                {
+                    var safeList = SafeProcessList(rawValue);
+                    if (safeList is not null) Add("parentProcesses", safeList);
+                    continue;
+                }
+                if (name == "launched_at_utc" && DateTimeOffset.TryParse(rawValue, out var launched))
+                {
+                    Add("launchedAtUtc", launched.ToUniversalTime().ToString("O"));
+                    continue;
+                }
+                var value = SafeCategory(rawValue, "observed", "synthetic", "unknown");
                 if (name is not null && value != "unknown") Add("evidence_" + name, value);
             }
         }
+    }
+
+    private static string? SafeProcessList(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var items = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(SafeAppLabel).Where(x => x is not null).Cast<string>().Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToArray();
+        return items.Length == 0 ? null : string.Join(',', items);
     }
 
     private static string? SafeAppLabel(string? value)
@@ -380,11 +424,24 @@ public sealed class RiskDecisionEngine
         => !string.IsNullOrWhiteSpace(value) && value.Length <= 96
             && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or ':');
 
-    private static string Explain(RiskLevel risk, DecisionKind decision, int d1, int d2, bool abnormal, bool uncertain, bool degraded)
+    private static string Explain(RiskLevel risk, DecisionKind decision, int d1, int d2, bool abnormal, bool uncertain, bool degraded,
+        bool hasTechnicalFinding)
     {
-        var context = $"{d1} signal(aux) comportemental(aux) et {d2} signal(aux) technique(s) ont été pris en compte.";
-        var rationale = abnormal ? "L’écart comportemental renforce le niveau de vigilance." : uncertain ? "L’identité ou le comportement reste incertain." : "Aucun écart comportemental confirmé n’a été utilisé pour réduire l’alerte technique.";
-        var health = degraded ? " Un démon est indisponible ou dégradé, donc le résultat reste prudent." : string.Empty;
-        return $"Risque {risk}. {context} {rationale}{health} Décision : {decision}. Toute action réelle reste à confirmer par une politique et ses autorisations.";
+        var context = $"Corrélation effectuée sur {d1} signal(aux) comportemental(aux) D1 et {d2} signal(aux) technique(s) D2.";
+        var rationale = abnormal && !hasTechnicalFinding ? "Divergence comportementale relevée par D1 sans indicateur technique D2 associé : niveau maintenu à une priorité modérée."
+            : abnormal ? "La divergence comportementale mesurée par D1 corrobore l'alerte technique D2 et justifie une escalade de priorité."
+            : uncertain ? "Identité ou contexte opérateur non confirmé ; vérification complémentaire requise."
+            : d2 > 0 ? "Alerte technique D2 active sans atténuation comportementale."
+            : "Aucun indicateur technique d'intrusion actif sur cette séquence.";
+        var health = degraded ? " Mode dégradé actif (télémétrie partielle d'un démon)." : string.Empty;
+        var actionNote = decision switch
+        {
+            DecisionKind.RUN_BOUNDED_SCAN => "Analyse Microsoft Defender rapide recommandée sous réserve d'approbation du propriétaire et de politique active.",
+            DecisionKind.REQUIRE_OWNER_CONFIRMATION => "Validation explicite du propriétaire requise avant poursuite ou exécution d'une mesure.",
+            DecisionKind.REQUEST_CONTEXT => "Collecte de contexte complémentaire déclenchée auprès des capteurs.",
+            DecisionKind.SAFE_DEGRADED => "Couverture télémétrique incomplète : posture de surveillance renforcée appliquée.",
+            _ => "Surveillance continue maintenue sans action corrective immédiate."
+        };
+        return $"Criticité {risk}. {context} {rationale}{health} {actionNote}";
     }
 }

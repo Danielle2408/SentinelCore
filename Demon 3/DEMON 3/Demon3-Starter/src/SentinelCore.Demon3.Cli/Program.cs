@@ -56,11 +56,13 @@ if (args.Length >= 1 && args[0] == "--serve")
     var actionMode = ActionCatalogMode.SimulationOnly;
     var reportsDirectory = DefaultReportsDirectory();
     var selectedModel = OllamaAdvisorOptions.Default.Model;
+    var disableTelegram = false;
     var additionalD1PipeClientSids = new List<string>();
     var additionalD2PipeClientSids = new List<string>();
     for (var i = 1; i < args.Length; i++)
     {
         if (args[i] == "--enable-defender-scan") actionMode = ActionCatalogMode.DefenderQuickScanEnabled;
+        else if (args[i] == "--disable-telegram") disableTelegram = true;
         else if (args[i] == "--reports-dir" && i + 1 < args.Length) reportsDirectory = Path.GetFullPath(args[++i]);
         else if (args[i] == "--model" && i + 1 < args.Length)
         {
@@ -79,12 +81,17 @@ if (args.Length >= 1 && args[0] == "--serve")
             { Console.Error.WriteLine("SID invalide. Exemple : S-1-5-80-123456789-123456789-123456789-123456789-123456789"); return; }
             (d1Role ? additionalD1PipeClientSids : additionalD2PipeClientSids).Add(sid);
         }
-        else { Console.Error.WriteLine("Usage : --serve [--enable-defender-scan] [--reports-dir <dossier>] [--model <modèle-local>] [--allow-d1-client-sid <SID-D1>] [--allow-d2-client-sid <SID-D2>]"); return; }
+        else { Console.Error.WriteLine("Usage : --serve [--enable-defender-scan] [--disable-telegram] [--reports-dir <dossier>] [--model <modèle-local>] [--allow-d1-client-sid <SID-D1>] [--allow-d2-client-sid <SID-D2>]"); return; }
     }
     using var stop = new CancellationTokenSource();
     Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; stop.Cancel(); };
     using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-    var advisor = new OllamaAmbiguousCaseAdvisor(http, OllamaAdvisorOptions.Default with { Model = selectedModel });
+    using var geminiHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+    var ollamaAdvisor = new OllamaAmbiguousCaseAdvisor(http, OllamaAdvisorOptions.Default with { Model = selectedModel });
+    var advisor = new HybridAmbiguousCaseAdvisor(
+        new GeminiAmbiguousCaseAdvisor(geminiHttp, apiKey: new GeminiApiKeyStore().Load()),
+        ollamaAdvisor,
+        notice => Console.WriteLine($"{DateTimeOffset.UtcNow:O} | INFO | {notice}"));
     var inboundJournal = new SqliteInboundMessageJournal(Path.Combine(reportsDirectory, "inbound-message-inbox.sqlite3"));
     await using var pipe = new NamedPipeInterDaemonServer(additionalD1ClientSids: additionalD1PipeClientSids,
         additionalD2ClientSids: additionalD2PipeClientSids, journal: inboundJournal);
@@ -94,18 +101,25 @@ if (args.Length >= 1 && args[0] == "--serve")
         new ActionCatalog(actionMode), sessionActivityReports: sessionActivityReports);
     using var telegramHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
     var telegramSettingsStore = new TelegramAlertSettingsStore();
-    var telegramReady = telegramSettingsStore.Load() is { Enabled: true };
+    var telegramReady = !disableTelegram && telegramSettingsStore.Load() is { Enabled: true };
     var telegramAlerts = new TelegramReportNotifier(reportStore, telegramSettingsStore,
         new TelegramBotApiClient(telegramHttp), notice => Console.WriteLine($"{DateTimeOffset.UtcNow:O} | INFO | {notice}"));
     host.ReportCreated += report => Console.WriteLine($"{report.CreatedAtUtc:O} | {report.Decision.CorrelationId} | {report.Decision.Risk} | {report.Decision.Decision} | comparaison {report.Comparison.Result}");
-    host.ReportCreated += report => { telegramAlerts.QueueIfImportant(report); };
+    host.ReportCreated += report => { if (telegramReady) telegramAlerts.QueueIfImportant(report); };
     host.OperationalNotice += notice => Console.WriteLine($"{DateTimeOffset.UtcNow:O} | INFO | {notice}");
+    host.SecurityAlertRaised += alert =>
+    {
+        Console.WriteLine($"{DateTimeOffset.UtcNow:O} | ALERTE | {alert.Replace('\n', ' ')}");
+        if (telegramReady) telegramAlerts.QueueSecurityAlert(alert);
+    };
     Console.WriteLine("Les rapports seront enregistrés dans : " + reportsDirectory);
     Console.WriteLine("Les rapports d’activité de session (démarrage, instantanés périodiques et arrêt normal) utilisent le même dossier.");
-    Console.WriteLine(telegramReady
+    Console.WriteLine(disableTelegram
+        ? "Telegram explicitement désactivé pour cette session de test locale."
+        : telegramReady
         ? "Telegram activé : rapports PDF pour HIGH/CRITICAL et cas ELEVATED non clarifiés par Ollama; simulations exclues."
         : "Telegram désactivé ou configuration illisible : aucun rapport de risque ne sera envoyé.");
-    Console.WriteLine($"Modèle Ollama : {selectedModel}. Mesures : {(actionMode == ActionCatalogMode.SimulationOnly ? "simulation" : "analyse rapide Microsoft Defender autorisée")}; confinement toujours bloqué sans validation propriétaire. Tape STOP ou Ctrl+C pour arrêter.");
+    Console.WriteLine($"IA principale : Gemini ({GeminiAmbiguousCaseAdvisor.DefaultModel}) avec repli local Ollama ({selectedModel}). Mesures : {(actionMode == ActionCatalogMode.SimulationOnly ? "simulation" : "analyse rapide Microsoft Defender autorisée")}; confinement toujours bloqué sans validation propriétaire. Tape STOP ou Ctrl+C pour arrêter.");
     // Start the IPC host before the asynchronous console reader. The latter can occupy the
     // initial worker scheduled for pipe startup on Windows, leaving a falsely-ready listener.
     var hostTask = host.RunAsync(stop.Token);
@@ -137,7 +151,7 @@ if (args.Length >= 1 && args[0] == "--serve")
     // Arm the Windows session hook before the notifier starts any synchronous journal work.
     // A slow or locked Telegram outbox must not leave a running protection host without its
     // pre-shutdown activity snapshot.
-    var telegramTask = telegramAlerts.RunAsync(stop.Token);
+    var telegramTask = telegramReady ? telegramAlerts.RunAsync(stop.Token) : Task.CompletedTask;
     try { await hostTask; }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     finally
@@ -199,10 +213,10 @@ if (args.Length is 1 or 2 && args[0] == "--ollama-advisory-demo")
                 "Simulation: enchaînement script puis téléchargement; relation parent, signature et destination manquantes.", ["D2-EVIDENCE-001"],
                 ["sequence=script->download", "missing=parentProcess,signerStatus,destinationReputation", "network=UNKNOWN"]),
             new SecuritySignalSummary("HumanBehaviorMonitor", "BEHAVIOR_DEVIATION", "LOW", 0.92,
-                "Simulation: usage habituel d’un IDE à une heure fréquente; vérification visuelle absente.", ["D1-CONTEXT-001"],
+                "Simulation: usage habituel d’un IDE à une heure fréquente; identité visuelle non confirmée dans ce scénario.", ["D1-CONTEXT-001"],
                 ["application=IDE.exe", "hourCommon=yes", "deviationPercent=18", "visualStatus=NOT_REQUESTED"])
         ],
-        [ContextRequestKind.D1_SESSION_CONTEXT, ContextRequestKind.D2_THREAT_DETAILS, ContextRequestKind.D1_VISUAL_IDENTITY]);
+        [ContextRequestKind.D1_SESSION_CONTEXT, ContextRequestKind.D2_THREAT_DETAILS]);
     var elapsed = Stopwatch.StartNew();
     var outcome = await advisor.AnalyzeAsync(syntheticCase);
     elapsed.Stop();

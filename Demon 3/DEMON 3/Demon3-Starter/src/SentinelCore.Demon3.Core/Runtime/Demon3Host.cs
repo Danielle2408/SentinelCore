@@ -35,6 +35,8 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     private readonly ConcurrentDictionary<string, VisualTransfer> _visualTransfers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Task, byte> _aiJobs = new();
     private readonly ConcurrentDictionary<string, byte> _actionRequests = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ActionExecutionResult> _completedActionResults = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _identityLockRequests = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PendingOwnerApproval> _ownerApprovals = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Task, byte> _requestJobs = new();
     private readonly ConcurrentDictionary<Task, byte> _actionJobs = new();
@@ -42,9 +44,11 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     // inference at a time avoids multiplying KV-cache/context memory for cases.
     private readonly SemaphoreSlim _aiSlots = new(1, 1);
     private int _queuedAiCases;
+    private volatile string? _lastKnownProfileId;
 
     public event Action<RiskReport>? ReportCreated;
     public event Action<string>? OperationalNotice;
+    public event Action<string>? SecurityAlertRaised;
 
     public async Task RunAsync(CancellationToken cancellationToken = default)
     {
@@ -130,6 +134,16 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             }
 
             var item = RiskDecisionEngine.FromEnvelope(envelope);
+            if (item.SourceDaemon == DaemonNames.HumanBehaviorMonitor
+                && item.AiFacts?.FirstOrDefault(f => f.StartsWith("profileId=", StringComparison.Ordinal)) is { } profileFact)
+                _lastKnownProfileId = profileFact["profileId=".Length..];
+            else if (item.SourceDaemon == DaemonNames.ThreatMonitor && !item.IsSynthetic
+                && _lastKnownProfileId is { Length: > 0 } knownProfile
+                && (item.AiFacts is null || !item.AiFacts.Any(f => f.StartsWith("profileId=", StringComparison.Ordinal))))
+            {
+                var enrichedFacts = (item.AiFacts ?? []).Append("profileId=" + knownProfile).Distinct(StringComparer.Ordinal).Take(16).ToArray();
+                item = item with { AiFacts = enrichedFacts };
+            }
             var buffer = _cases.GetOrAdd(envelope.CorrelationId, _ => new CaseBuffer(DateTimeOffset.UtcNow));
             buffer.Add(item);
             var related = buffer.Snapshot();
@@ -138,7 +152,15 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             var decision = engine.Evaluate(envelope.CorrelationId, related, degraded);
             RiskReport? savedReport = null;
             if (RiskReportStore.ShouldPersistDecision(decision, related))
-                savedReport = await reports.SaveAsync(decision, related, cancellationToken: cancellationToken).ConfigureAwait(false);
+            {
+                savedReport = await reports.SaveOrUpdateIncidentAsync(decision, related, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (savedReport is not null && savedReport.ActionResult is null
+                    && _completedActionResults.TryGetValue(envelope.CorrelationId + "|" + decision.ProposedAction, out var priorAction))
+                {
+                    await reports.UpdateActionResultAsync(savedReport.ReportId, priorAction, cancellationToken).ConfigureAwait(false);
+                    savedReport = savedReport with { ActionResult = priorAction, Decision = savedReport.Decision with { SimulationOnly = priorAction.SimulationOnly } };
+                }
+            }
             if (!syntheticCase && sessionActivityReports is not null)
             {
                 try
@@ -180,9 +202,13 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             var actionKey = envelope.CorrelationId + "|" + decision.ProposedAction;
             var hardCritical = related.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor
                 && x.MessageType == "THREAT_FINDING" && x.Severity == "CRITICAL");
-            if ((!needsAi || hardCritical) && decision.ProposedAction != ProposedAction.NONE
+            if ((!needsAi || hardCritical || decision.ProposedAction == ProposedAction.RUN_DEFENDER_SCAN)
+                && decision.ProposedAction != ProposedAction.NONE
                 && savedReport is not null && _actionRequests.TryAdd(actionKey, 0))
                 TrackJob(_actionJobs, ExecuteActionInBackgroundAsync(envelope.CorrelationId, decision, related, savedReport, cancellationToken));
+            if (ShouldTriggerIdentityLock(related, decision)
+                && _identityLockRequests.TryAdd(envelope.CorrelationId, 0))
+                TrackJob(_actionJobs, TriggerIdentityLockAsync(envelope.CorrelationId, decision, cancellationToken));
             if (envelope.MessageType == "VISUAL_IDENTITY_RESPONSE"
                 && envelope.Payload.TryGetProperty("evidenceRef", out var evidenceRefElement)
                 && evidenceRefElement.ValueKind == JsonValueKind.String
@@ -265,11 +291,30 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         {
             var synthetic = related.Any(x => x.IsSynthetic);
             var ownerApproved = false;
-            if (!synthetic && decision.ProposedAction == ProposedAction.RUN_DEFENDER_SCAN && actions.RequiresOwnerApprovalForEnabledActions)
-                ownerApproved = await RequestOwnerApprovalAsync(correlationId, decision.ProposedAction, token).ConfigureAwait(false);
+            if (!synthetic && decision.ProposedAction == ProposedAction.RUN_DEFENDER_SCAN
+                && decision.RequiresHumanApproval && actions.RequiresOwnerApprovalForEnabledActions)
+            {
+                ownerApproved = await RequestOwnerApprovalAsync(correlationId, decision.ProposedAction.ToString(),
+                    TimeSpan.FromSeconds(45), "AUTHORIZE_SECURITY_MEASURE", token).ConfigureAwait(false);
+                if (!ownerApproved)
+                {
+                    SecurityAlertRaised?.Invoke(
+                        $"SENTINELCORE — ÉCHEC D'AUTHENTIFICATION PROPRIÉTAIRE\nDossier : {correlationId}\nValidation maître refusée ou expirée pour {decision.ProposedAction}.");
+                }
+            }
             var result = await actions.ExecuteAsync(decision, related, token, forceSimulation: synthetic, ownerApproved: ownerApproved).ConfigureAwait(false);
+            _completedActionResults[correlationId + "|" + decision.ProposedAction] = result;
             await reports.UpdateActionResultAsync(report.ReportId, result, token).ConfigureAwait(false);
-            ReportCreated?.Invoke(report with { ActionResult = result, Decision = decision with { SimulationOnly = result.SimulationOnly } });
+            var latest = await reports.ReadLatestForCorrelationAsync(correlationId, token).ConfigureAwait(false);
+            if (latest is not null && latest.ReportId != report.ReportId && latest.ActionResult is null)
+            {
+                await reports.UpdateActionResultAsync(latest.ReportId, result, token).ConfigureAwait(false);
+                ReportCreated?.Invoke(latest with { ActionResult = result, Decision = latest.Decision with { SimulationOnly = result.SimulationOnly } });
+            }
+            else
+            {
+                ReportCreated?.Invoke(report with { ActionResult = result, Decision = decision with { SimulationOnly = result.SimulationOnly } });
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception)
@@ -281,13 +326,74 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         }
     }
 
-    private async Task<bool> RequestOwnerApprovalAsync(string correlationId, ProposedAction action, CancellationToken token)
+    private static bool ShouldTriggerIdentityLock(IReadOnlyList<DecisionEvidence> related, RiskDecision decision)
+    {
+        if (related.Any(x => x.IsSynthetic)) return false;
+        var hasHighTechnicalAlert = related.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor
+            && x.MessageType == "THREAT_FINDING"
+            && (x.Severity.Equals("high", StringComparison.OrdinalIgnoreCase)
+                || x.Severity.Equals("critical", StringComparison.OrdinalIgnoreCase)))
+            || (decision.Risk is RiskLevel.HIGH or RiskLevel.CRITICAL
+                && related.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor && x.MessageType == "THREAT_FINDING"));
+        if (!hasHighTechnicalAlert) return false;
+
+        return related.Any(x => x.SourceDaemon == DaemonNames.HumanBehaviorMonitor
+            && ((x.MessageType == "BEHAVIOR_DEVIATION"
+                    && (x.ReasonCode is "BEHAVIOR_DIFFERENT" or "SYNTHETIC_INPUT_DETECTED" or "DIVERGENCE_OVER_60"
+                        || x.Severity.Equals("high", StringComparison.OrdinalIgnoreCase)
+                        || x.Severity.Equals("critical", StringComparison.OrdinalIgnoreCase)))
+                || (x.MessageType == "VISUAL_IDENTITY_RESPONSE"
+                    && x.ReasonCode is "NO_PROFILE_OVER_CALIBRATED_THRESHOLD" or "SPOOF_SUSPECTED")));
+    }
+
+    private async Task TriggerIdentityLockAsync(string correlationId, RiskDecision decision, CancellationToken token)
+    {
+        try
+        {
+            SecurityAlertRaised?.Invoke(
+                $"SENTINELCORE — VERROUILLAGE DE SÉCURITÉ DÉCLENCHÉ\nDossier : {correlationId}\nCriticité : {decision.Risk}\nDoute élevé sur l'identité corrélé à une alerte technique D2. Verrouillage plein écran actif (mot de passe maître ou reconnaissance faciale requis).");
+            var triggeredReport = await reports.AppendReasonCodeForCorrelationAsync(correlationId, "IDENTITY_LOCK_TRIGGERED",
+                "Verrouillage plein écran déclenché pour doute élevé sur l'identité.", token).ConfigureAwait(false);
+            if (triggeredReport is not null) ReportCreated?.Invoke(triggeredReport);
+            if (sessionActivityReports is not null)
+            {
+                try { await sessionActivityReports.RecordActivityAsync(DaemonNames.RiskResponseGuard, "IDENTITY_LOCK", "CRITICAL", "IDENTITY_LOCK_TRIGGERED", correlationId, DateTimeOffset.UtcNow, token).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { OperationalNotice?.Invoke($"Verrouillage non inscrit au journal de session : {ex.GetType().Name}."); }
+            }
+
+            var unlocked = await RequestOwnerApprovalAsync(correlationId, "IDENTITY_LOCK_SCREEN",
+                TimeSpan.FromMinutes(10), "LOCK_WORKSTATION_HIGH_IDENTITY_DOUBT", token).ConfigureAwait(false);
+            var outcomeCode = unlocked ? "IDENTITY_LOCK_VERIFIED" : "IDENTITY_LOCK_FAILED_OR_EXPIRED";
+            var outcomeText = unlocked
+                ? "Identité du propriétaire confirmée (mot de passe maître ou reconnaissance faciale); poste déverrouillé."
+                : "Échec ou expiration de la vérification d'identité pendant le verrouillage du poste.";
+            var completedReport = await reports.AppendReasonCodeForCorrelationAsync(correlationId, outcomeCode, outcomeText, token).ConfigureAwait(false);
+            if (completedReport is not null) ReportCreated?.Invoke(completedReport);
+            SecurityAlertRaised?.Invoke(
+                unlocked
+                    ? $"SENTINELCORE — POSTE DÉVERROUILLÉ\nDossier : {correlationId}\nIdentité confirmée par le propriétaire."
+                    : $"SENTINELCORE — ÉCHEC DE VÉRIFICATION D'IDENTITÉ\nDossier : {correlationId}\n{outcomeText}");
+            if (sessionActivityReports is not null)
+            {
+                try { await sessionActivityReports.RecordActivityAsync(DaemonNames.RiskResponseGuard, "IDENTITY_LOCK", unlocked ? "LOW" : "CRITICAL", outcomeCode, correlationId, DateTimeOffset.UtcNow, token).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { OperationalNotice?.Invoke($"Résultat du verrouillage non inscrit au journal de session : {ex.GetType().Name}."); }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            OperationalNotice?.Invoke($"Erreur lors du pilotage du verrouillage d'identité ({correlationId}) : {ex.GetType().Name}.");
+        }
+    }
+
+    private async Task<bool> RequestOwnerApprovalAsync(string correlationId, string actionId, TimeSpan timeout, string purpose, CancellationToken token)
     {
         var challengeId = Guid.NewGuid().ToString("N");
         var requestedAt = DateTimeOffset.UtcNow;
-        var deadline = requestedAt.AddSeconds(45);
-        var pending = new PendingOwnerApproval(challengeId, action.ToString(), requestedAt, deadline);
-        if (!_ownerApprovals.TryAdd(correlationId, pending)) return false;
+        var deadline = requestedAt.Add(timeout);
+        var pending = new PendingOwnerApproval(challengeId, actionId, requestedAt, deadline);
+        var approvalKey = correlationId + "|" + actionId;
+        if (!_ownerApprovals.TryAdd(approvalKey, pending)) return false;
         var request = new DaemonEnvelope
         {
             MessageId = Guid.NewGuid(), CorrelationId = correlationId, TimestampUtc = requestedAt,
@@ -295,41 +401,42 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             MessageType = "MASTER_AUTH_REQUIRED", SchemaVersion = 1, ExpiresAtUtc = deadline,
             Payload = JsonSerializer.SerializeToElement(new
             {
-                challengeId, actionId = action.ToString(), requestedAtUtc = requestedAt,
-                deadlineUtc = deadline, purpose = "AUTHORIZE_SECURITY_MEASURE"
+                challengeId, actionId, requestedAtUtc = requestedAt,
+                deadlineUtc = deadline, purpose
             })
         };
         try
         {
-            OperationalNotice?.Invoke($"D3 demande l’accord du propriétaire pour {action} ({correlationId}).");
+            OperationalNotice?.Invoke($"D3 demande l’authentification du propriétaire pour {actionId} ({correlationId}).");
             await bus.SendAsync(request, token).ConfigureAwait(false);
             return await pending.Completion.Task.WaitAsync(deadline - DateTimeOffset.UtcNow, token).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
-            OperationalNotice?.Invoke($"Aucun accord du propriétaire reçu à temps pour {action} ({correlationId}); mesure bloquée.");
+            OperationalNotice?.Invoke($"Aucune confirmation du propriétaire reçue à temps pour {actionId} ({correlationId}).");
             return false;
         }
         catch (IOException)
         {
-            OperationalNotice?.Invoke($"D1 indisponible pour l’authentification du propriétaire; {action} bloquée.");
+            OperationalNotice?.Invoke($"D1 indisponible pour l’authentification du propriétaire; {actionId} non confirmé.");
             return false;
         }
-        finally { _ownerApprovals.TryRemove(new KeyValuePair<string, PendingOwnerApproval>(correlationId, pending)); }
+        finally { _ownerApprovals.TryRemove(new KeyValuePair<string, PendingOwnerApproval>(approvalKey, pending)); }
     }
 
     private void HandleOwnerApprovalResult(DaemonEnvelope envelope)
     {
-        if (!_ownerApprovals.TryGetValue(envelope.CorrelationId, out var pending))
-        {
-            OperationalNotice?.Invoke($"Réponse d’approbation D1 sans demande active ignorée ({envelope.CorrelationId}).");
-            return;
-        }
         var payload = envelope.Payload;
         var challenge = payload.TryGetProperty("challengeId", out var challengeElement) && challengeElement.ValueKind == JsonValueKind.String
             ? challengeElement.GetString() : null;
         var actionId = payload.TryGetProperty("actionId", out var actionElement) && actionElement.ValueKind == JsonValueKind.String
             ? actionElement.GetString() : null;
+        var approvalKey = envelope.CorrelationId + "|" + (actionId ?? string.Empty);
+        if (!_ownerApprovals.TryGetValue(approvalKey, out var pending))
+        {
+            OperationalNotice?.Invoke($"Réponse d’approbation D1 sans demande active ignorée ({envelope.CorrelationId}).");
+            return;
+        }
         var approved = payload.TryGetProperty("approved", out var approvedElement)
             && approvedElement.ValueKind is JsonValueKind.True or JsonValueKind.False && approvedElement.GetBoolean();
         var verifiedAt = payload.TryGetProperty("verifiedAtUtc", out var verifiedElement)
@@ -342,9 +449,9 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             && (!approved || verifiedAt is { } at && at >= pending.RequestedAtUtc && at <= pending.DeadlineUtc && at <= DateTimeOffset.UtcNow);
         pending.Completion.TrySetResult(valid && approved);
         if (!valid || !approved)
-            OperationalNotice?.Invoke($"Accord du propriétaire refusé, invalide ou expiré pour {pending.ActionId} ({envelope.CorrelationId}).");
+            OperationalNotice?.Invoke($"Authentification du propriétaire refusée, invalide ou expirée pour {pending.ActionId} ({envelope.CorrelationId}).");
         else
-            OperationalNotice?.Invoke($"Accord du propriétaire confirmé pour {pending.ActionId} ({envelope.CorrelationId}).");
+            OperationalNotice?.Invoke($"Authentification du propriétaire confirmée pour {pending.ActionId} ({envelope.CorrelationId}).");
     }
 
     private async Task RequestVisualEvidenceChunkAsync(string correlationId, string evidenceRef, int offset, CancellationToken token)
@@ -498,9 +605,21 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
                         { OperationalNotice?.Invoke($"Décision IA non ajoutée au rapport de session : {exception.GetType().Name}."); }
                     }
                     ReportCreated?.Invoke(finalReport);
-                    if (finalDecision.ProposedAction != ProposedAction.NONE
-                        && _actionRequests.TryAdd(correlationId + "|AI|" + finalDecision.ProposedAction, 0))
-                        TrackJob(_actionJobs, ExecuteActionInBackgroundAsync(correlationId, finalDecision, related, finalReport, token));
+                    if (finalDecision.ProposedAction != ProposedAction.NONE)
+                    {
+                        var aiActionKey = correlationId + "|AI|" + finalDecision.ProposedAction;
+                        if (_actionRequests.TryAdd(aiActionKey, 0))
+                            TrackJob(_actionJobs, ExecuteActionInBackgroundAsync(correlationId, finalDecision, related, finalReport, token));
+                        else if (finalReport.ActionResult is null
+                            && _completedActionResults.TryGetValue(correlationId + "|" + finalDecision.ProposedAction, out var existingResult))
+                        {
+                            await reports.UpdateActionResultAsync(finalReport.ReportId, existingResult, token).ConfigureAwait(false);
+                            ReportCreated?.Invoke(finalReport with { ActionResult = existingResult, Decision = finalDecision with { SimulationOnly = existingResult.SimulationOnly } });
+                        }
+                    }
+                    if (ShouldTriggerIdentityLock(related, finalDecision)
+                        && _identityLockRequests.TryAdd(correlationId, 0))
+                        TrackJob(_actionJobs, TriggerIdentityLockAsync(correlationId, finalDecision, token));
                 }
             }
             else
@@ -514,14 +633,14 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (IOException)
         {
-            var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, OllamaAdvisorOptions.Default.Model, "OLLAMA_IO_FAILURE");
+            var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, advisor.Model, "OLLAMA_IO_FAILURE");
             await reports.UpdateLatestAiAdviceAsync(correlationId, failed, token).ConfigureAwait(false);
             await PublishLatestReportAsync(correlationId, token).ConfigureAwait(false);
             await ScheduleDeterministicFallbackActionAsync(correlationId, decision, related, token).ConfigureAwait(false);
         }
         catch (Exception)
         {
-            var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, OllamaAdvisorOptions.Default.Model, "AI_ADVISOR_INTERNAL_ERROR");
+            var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, advisor.Model, "AI_ADVISOR_INTERNAL_ERROR");
             await reports.UpdateLatestAiAdviceAsync(correlationId, failed, token).ConfigureAwait(false);
             await PublishLatestReportAsync(correlationId, token).ConfigureAwait(false);
             await ScheduleDeterministicFallbackActionAsync(correlationId, decision, related, token).ConfigureAwait(false);
@@ -549,7 +668,7 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
     private async Task RecordAiQueueSaturationAsync(string correlationId, RiskDecision decision,
         IReadOnlyList<DecisionEvidence> related, CancellationToken token)
     {
-        var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, OllamaAdvisorOptions.Default.Model, "AI_QUEUE_CAPACITY_REACHED");
+        var failed = AdvisorOutcome.Failure(AdvisorStatus.Unavailable, advisor.Model, "AI_QUEUE_CAPACITY_REACHED");
         await reports.UpdateLatestAiAdviceAsync(correlationId, failed, token).ConfigureAwait(false);
         await PublishLatestReportAsync(correlationId, token).ConfigureAwait(false);
         await ScheduleDeterministicFallbackActionAsync(correlationId, decision, related, token).ConfigureAwait(false);
@@ -565,7 +684,7 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             TrackJob(_actionJobs, ExecuteActionInBackgroundAsync(correlationId, decision, related, latest, token));
     }
 
-    private static RiskDecision CreateDecisionFromAdvice(string correlationId, RiskAdvice advice,
+    internal static RiskDecision CreateDecisionFromAdvice(string correlationId, RiskAdvice advice,
         IReadOnlyList<DecisionEvidence> signals, RiskDecision fallback)
     {
         var risk = advice.RiskBand switch
@@ -601,12 +720,23 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         // Ollama advises on the case, but it cannot undercut D3's deterministic
         // policy result. That result already includes any one-level reduction
         // supported by a recent, live D1 owner verification.
-        var deterministicFloor = technicalFloor;
+        var deterministicFloor = fallback.Risk > technicalFloor ? fallback.Risk : technicalFloor;
         var unknownSafetyFloor = fallback.Risk == RiskLevel.UNKNOWN
             && (risk is RiskLevel.LOW or RiskLevel.GUARDED);
         var floorApplied = deterministicFloor > risk || unknownSafetyFloor;
         if (unknownSafetyFloor) risk = RiskLevel.UNKNOWN;
         else if (floorApplied) risk = deterministicFloor;
+
+        var hasStrongTechnicalFinding = signals.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor
+            && x.MessageType == "THREAT_FINDING" && x.Severity is "HIGH" or "CRITICAL");
+        var modelRiskCappedByEvidence = !hasStrongTechnicalFinding && risk > fallback.Risk;
+        if (modelRiskCappedByEvidence)
+        {
+            // Missing telemetry and behavioral context can justify investigation, but Ollama
+            // cannot turn those gaps into a HIGH/CRITICAL verdict without a strong D2 finding.
+            risk = fallback.Risk;
+            floorApplied = true;
+        }
 
         var action = ProposedAction.NONE;
         var kind = DecisionKind.MONITOR;
@@ -669,7 +799,9 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         // A model can propose only a closed action set; a typed action still has to satisfy D3's capability policy.
         var reasonCodes = signals.Select(x => x.ReasonCode).Where(x => !string.IsNullOrWhiteSpace(x))
             .Cast<string>().Where(IsSafeReasonCode).Distinct(StringComparer.Ordinal).ToList();
-        if (floorApplied)
+        if (modelRiskCappedByEvidence)
+            reasonCodes.Add("AI_RISK_CAPPED_WITHOUT_STRONG_TECHNICAL_FINDING");
+        if (floorApplied && !modelRiskCappedByEvidence)
             reasonCodes.Add(unknownSafetyFloor ? "AI_RESULT_HELD_AT_UNKNOWN_BY_DEGRADED_POLICY"
                 : technicalFloor >= fallback.Risk
                     ? ownerVisuallyConfirmed ? "AI_RESULT_RAISED_TO_OWNER_VERIFIED_D2_FLOOR" : "AI_RESULT_RAISED_TO_D2_TECHNICAL_FLOOR"
@@ -678,7 +810,9 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
         // The model may cite only known evidence, and it cannot remove D1/D2 evidence from D3's final audit.
         var evidenceRefs = validEvidence.Concat(advice.EvidenceRefs.Where(validEvidence.Contains))
             .Distinct(StringComparer.Ordinal).Take(64).ToArray();
-        var explanation = $"Analyse Ollama : {advice.Assessment} (confiance {advice.Confidence:P0}). {advice.Rationale}";
+        var explanation = modelRiskCappedByEvidence
+            ? $"Ollama proposait {advice.RiskBand} (confiance declaree {advice.Confidence:P0}), mais aucun constat technique fort ne l'appuie. SentinelCore conserve la priorite {risk}; les donnees manquantes ne confirment pas une attaque."
+            : $"Analyse Ollama : {advice.Assessment} (confiance declaree {advice.Confidence:P0}). {advice.Rationale}";
         if (advice.SuggestedMeasure == SuggestedMeasure.CAPABILITY_GAP)
             explanation += " Aucune capacité correspondante n’est installée; le playbook éventuel reste un texte à examiner, jamais une commande exécutée.";
         return new RiskDecision(correlationId, risk, kind, action, explanation, reasonCodes.Distinct(StringComparer.Ordinal).Take(32).ToArray(), evidenceRefs,
@@ -980,7 +1114,7 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             { OperationalNotice?.Invoke($"Absence de contexte non ajoutée au rapport de session : {exception.GetType().Name}."); }
         }
         var decision = engine.Evaluate(correlationId, related, IsDegraded(DateTimeOffset.UtcNow));
-        var report = await reports.SaveAsync(decision, related, cancellationToken: token).ConfigureAwait(false);
+        var report = await reports.SaveOrUpdateIncidentAsync(decision, related, cancellationToken: token).ConfigureAwait(false);
         if (sessionActivityReports is not null && related.All(x => !x.IsSynthetic))
         {
             try { await sessionActivityReports.RecordDecisionAsync(decision.Risk.ToString(), decision.Decision.ToString(), correlationId, decision.DecidedAtUtc, token).ConfigureAwait(false); }
@@ -996,15 +1130,24 @@ public sealed class Demon3Host(NamedPipeInterDaemonServer bus, RiskDecisionEngin
             .Any(name => !_heartbeats.TryGetValue(name, out var last) || now - last > TimeSpan.FromSeconds(30));
 
     private static bool ShouldAskAi(RiskDecision decision, IReadOnlyList<DecisionEvidence> signals)
-        => decision.Risk is RiskLevel.UNKNOWN or RiskLevel.ELEVATED
-            || signals.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor
-                && x.MessageType is "THREAT_FINDING" or "TELEMETRY_GAP")
+    {
+        // A sensor outage is already an explicit deterministic result. Repeated health gaps
+        // contain no ambiguous threat evidence and must not trigger a model call every few seconds.
+        var hasAmbiguousSecurityEvidence = signals.Any(x =>
+            (x.SourceDaemon == DaemonNames.ThreatMonitor && x.MessageType == "THREAT_FINDING")
+            || (x.SourceDaemon == DaemonNames.HumanBehaviorMonitor
+                && x.MessageType is "BEHAVIOR_DEVIATION" or "VISUAL_IDENTITY_RESPONSE"));
+        if (!hasAmbiguousSecurityEvidence) return false;
+
+        return decision.Risk is RiskLevel.UNKNOWN or RiskLevel.ELEVATED
+            || signals.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor && x.MessageType == "THREAT_FINDING")
             || signals.Any(x => x.SourceDaemon == DaemonNames.HumanBehaviorMonitor
                 && x.MessageType is "BEHAVIOR_DEVIATION" or "VISUAL_IDENTITY_RESPONSE")
             || (signals.Any(x => x.SourceDaemon == DaemonNames.HumanBehaviorMonitor)
                 && signals.Any(x => x.SourceDaemon == DaemonNames.ThreatMonitor)
                 && signals.Any(x => x.Severity is "HIGH" or "CRITICAL")
                 && signals.Any(x => x.Severity is "LOW" or "UNKNOWN"));
+    }
 
     private void RemoveExpiredCases()
     {

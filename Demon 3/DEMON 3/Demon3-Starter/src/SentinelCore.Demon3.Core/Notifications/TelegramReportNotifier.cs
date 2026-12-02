@@ -17,6 +17,8 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
         SingleReader = true,
         SingleWriter = false
     });
+    private readonly ConcurrentQueue<string> _urgentAlerts = new();
+    private readonly SemaphoreSlim _urgentSignal = new(0, int.MaxValue);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _queuedCases = new(StringComparer.Ordinal);
     private readonly TelegramAlertOutboxStore _outbox = outbox ?? new TelegramAlertOutboxStore();
 
@@ -33,15 +35,26 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
         return false;
     }
 
+    public bool QueueSecurityAlert(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        if (_urgentAlerts.Count >= 32) return false;
+        _urgentAlerts.Enqueue(message.Length <= 4000 ? message : message[..4000]);
+        _urgentSignal.Release();
+        return true;
+    }
+
     public async Task RunAsync(CancellationToken cancellationToken)
     {
         foreach (var entry in _outbox.ReadAll())
             _queuedCases.TryAdd(entry.CorrelationId, entry.QueuedAtUtc);
 
         Task<bool>? waitingForInput = null;
+        Task? waitingForUrgent = null;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            await FlushUrgentAlertsAsync(cancellationToken).ConfigureAwait(false);
             while (_queue.Reader.TryRead(out var incoming))
             {
                 var destination = settings.Load();
@@ -72,24 +85,54 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
             var nextAttempt = _outbox.ReadAll().Where(x => !x.Delivered)
                 .Select(x => (DateTimeOffset?)x.NextAttemptAtUtc).Min();
             waitingForInput ??= _queue.Reader.WaitToReadAsync(cancellationToken).AsTask();
+            waitingForUrgent ??= _urgentSignal.WaitAsync(cancellationToken);
             if (nextAttempt is null)
             {
-                if (!await waitingForInput.ConfigureAwait(false)) return;
-                waitingForInput = null;
+                var ready = await Task.WhenAny(waitingForInput, waitingForUrgent).ConfigureAwait(false);
+                if (ready == waitingForInput)
+                {
+                    if (!await waitingForInput.ConfigureAwait(false)) return;
+                    waitingForInput = null;
+                }
+                else
+                {
+                    await waitingForUrgent.ConfigureAwait(false);
+                    waitingForUrgent = null;
+                }
                 continue;
             }
 
             var delay = nextAttempt.Value - DateTimeOffset.UtcNow;
             if (delay <= TimeSpan.Zero) continue;
             var delayed = Task.Delay(delay, cancellationToken);
-            var completed = await Task.WhenAny(waitingForInput, delayed).ConfigureAwait(false);
+            var completed = await Task.WhenAny(waitingForInput, waitingForUrgent, delayed).ConfigureAwait(false);
             if (completed == waitingForInput)
             {
                 if (!await waitingForInput.ConfigureAwait(false)) return;
                 waitingForInput = null;
             }
+            else if (completed == waitingForUrgent)
+            {
+                await waitingForUrgent.ConfigureAwait(false);
+                waitingForUrgent = null;
+            }
             else await delayed.ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task FlushUrgentAlertsAsync(CancellationToken cancellationToken)
+    {
+        if (_urgentAlerts.IsEmpty) return;
+        var destination = settings.Load();
+        while (_urgentAlerts.TryDequeue(out var text))
+        {
+            if (destination is not { Enabled: true }) continue;
+            var result = await client.SendMessageAsync(destination, text, cancellationToken).ConfigureAwait(false);
+            if (!result.Succeeded)
+                notice?.Invoke($"Telegram : alerte urgente non remise ({result.ReasonCode}).");
+            else
+                notice?.Invoke("Telegram : notification de sécurité envoyée.");
         }
     }
 
@@ -146,9 +189,11 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
 
     private static bool IsImportant(RiskReport report)
         => report.Decision.Risk is RiskLevel.HIGH or RiskLevel.CRITICAL
-            || (int)report.Decision.Risk >= (int)RiskLevel.ELEVATED
+            || ((int)report.Decision.Risk >= (int)RiskLevel.ELEVATED
                 && (report.AiAdvice?.Status is AdvisorStatus.Unavailable or AdvisorStatus.InvalidResponse
-                    || report.AiAdvice?.Advice?.RiskBand == AdviceRiskBand.UNCERTAIN);
+                    || report.AiAdvice?.Advice?.RiskBand == AdviceRiskBand.UNCERTAIN))
+            || report.Decision.ReasonCodes.Any(code => code is "IDENTITY_LOCK_TRIGGERED"
+                or "IDENTITY_LOCK_FAILED_OR_EXPIRED" or "OWNER_IDENTITY_DOUBT_HIGH" or "SPOOF_SUSPECTED");
 
     private static string BuildCaption(RiskReport report)
     {
@@ -157,13 +202,16 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
             RiskLevel.CRITICAL => "CRITIQUE", RiskLevel.HIGH => "ÉLEVÉ", RiskLevel.ELEVATED => "IMPORTANT",
             RiskLevel.LOW => "FAIBLE", _ => "INDÉTERMINÉ"
         };
-        var decision = report.Decision.Decision.ToString().ToUpperInvariant() switch
+        var decision = report.Decision.Decision switch
         {
-            "SAFE_DEGRADED" => "Protection prudente (capacités réduites)",
-            "ALLOW" => "Activité autorisée selon les règles configurées",
-            "BLOCK" => "Activité bloquée selon les règles configurées",
-            "REQUIRE_APPROVAL" => "Validation requise",
-            _ => "Mesure définie par les règles et autorisations de SentinelCore"
+            DecisionKind.MONITOR => "Surveillance continue",
+            DecisionKind.REQUEST_CONTEXT => "Collecte de contexte complémentaire",
+            DecisionKind.REQUIRE_OWNER_CONFIRMATION => "Confirmation du propriétaire requise",
+            DecisionKind.RUN_BOUNDED_SCAN => "Analyse Microsoft Defender recommandée",
+            DecisionKind.CONTAINMENT_REVIEW => "Revue de confinement requise",
+            DecisionKind.CAPABILITY_GAP => "Capacité manquante identifiée",
+            DecisionKind.SAFE_DEGRADED => "Posture prudente (télémétrie partielle)",
+            _ => "Mesure définie par SentinelCore"
         };
         var sources = report.Signals.Select(signal => signal.SourceDaemon switch
             {
@@ -172,12 +220,17 @@ public sealed class TelegramReportNotifier(RiskReportStore reports, TelegramAler
                 _ => "Démon de sécurité"
             }).Distinct().ToArray();
         var summary = sources.Length == 0
-            ? "D3 a créé une alerte à partir des informations disponibles."
-            : $"Alerte établie à partir des signaux de : {string.Join(", ", sources)}.";
+            ? "Incident généré par le moteur de corrélation D3."
+            : $"Corrélation issue de : {string.Join(", ", sources)}.";
+        if (report.Decision.ReasonCodes.Contains("IDENTITY_LOCK_TRIGGERED", StringComparer.Ordinal))
+            summary += " Doute élevé sur l'identité : verrouillage du poste déclenché.";
         if (report.AiAdvice?.Status is AdvisorStatus.Unavailable or AdvisorStatus.InvalidResponse)
-            summary += " Le conseiller IA local n’a pas fourni d’avis exploitable.";
-        return $"SENTINELCORE — ALERTE DE SÉCURITÉ\nNiveau : {risk}\nDécision : {decision}\n"
-            + $"Heure : {report.CreatedAtUtc.ToLocalTime():dd/MM/yyyy HH:mm:ss}\nRéférence : {report.Decision.CorrelationId}\n{summary}";
+            summary += " Analyse IA indisponible : verdict fondé sur les règles D3.";
+        var meta = RiskReportPdfWriter.ExtractIncidentMetadata(report);
+        var caption = $"SENTINELCORE — RAPPORT D'INCIDENT SOC\nCriticité : {risk}\nDécision : {decision}\n"
+            + $"Processus suspect(s) : {meta.SuspectProcesses}\nLancement : {meta.LaunchedAtLocal}\nProfil : {meta.ProfileId}\n"
+            + $"Horodatage rapport : {report.CreatedAtUtc.ToLocalTime():dd/MM/yyyy HH:mm:ss}\nDossier : {report.Decision.CorrelationId}\n{summary}";
+        return caption.Length <= 1024 ? caption : caption[..1024];
     }
 
     private void PruneOldCases()
