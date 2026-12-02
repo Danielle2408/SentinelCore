@@ -20,10 +20,13 @@ internal static class Demon2Checks
         try
         {
             await Check("Sysmon event normalization", NormalizeSysmonEvents);
+            if (OperatingSystem.IsWindows())
+                await Check("D2 desktop demo fixtures traverse detection and stay synthetic", ValidateD2DemoFixtures);
             await Check("Defender events normalize into privacy-minimized findings", NormalizeDefenderEvents);
             await Check("Removable-media scan events normalize into local audit records", NormalizeRemovableMediaEvents);
             await Check("PowerShell 4104 events produce category-only script findings", NormalizePowerShellEvents);
             if (OperatingSystem.IsWindows()) await Check("PowerShell policy limitation appears in sensor health", PowerShellConfigurationHealth);
+            await Check("PowerShell 4104 policy status is explicit and read-only", PowerShellPolicyClassification);
             await Check("Security input and diagnostic logging boundaries", SecurityInputBoundaries);
             await Check("Common envelope validation and JSONL", ValidateAndPublishEnvelope);
             await Check("SESSION_CONTEXT_RESPONSE category validation", ValidateSessionContextResponse);
@@ -152,14 +155,65 @@ internal static class Demon2Checks
     }
 
     [SupportedOSPlatform("windows")]
+    private static Task ValidateD2DemoFixtures()
+    {
+        var cases = new[]
+        {
+            (Id: D2SimulationPipe.DownloadScriptNetworkScenario, ExpectedRule: "download_chain"),
+            (Id: D2SimulationPipe.RapidFileChangeBurstScenario, ExpectedRule: "file_burst")
+        };
+        foreach (var testCase in cases)
+        {
+            var raw = D2SimulationPipe.CreateFixture(Guid.NewGuid(), testCase.Id);
+            True(raw.Count > 0, $"{testCase.Id} must generate events.");
+            True(raw.All(record => record.SourceName == "Sysmon" && record.BookmarkXml is null),
+                $"{testCase.Id} can inject generated cursor-free Sysmon records only.");
+
+            var normalizer = new SysmonEventNormalizer();
+            var events = new List<CanonicalEvent>();
+            foreach (var record in raw)
+            {
+                True(normalizer.TryNormalize(record, out var item, out var error),
+                    $"{testCase.Id} fixture should normalize: {error}");
+                True(item!.Fields?.GetValueOrDefault("synthetic") == "true",
+                    $"{testCase.Id} must stay marked synthetic after normalization.");
+                events.Add(item);
+            }
+
+            var detector = new DetectionEngine();
+            var findings = events.SelectMany(item => detector.Evaluate(item, events,
+                item.TimestampUtc.AddSeconds(1)).Findings).ToArray();
+            True(findings.Any(finding => finding.RuleId == testCase.ExpectedRule),
+                $"{testCase.Id} should trigger the real {testCase.ExpectedRule} rule.");
+        }
+
+        True(D2SimulationPipe.CreateFixture(Guid.NewGuid(), D2SimulationPipe.RapidFileChangeBurstScenario)
+            .Count == 30, "The rapid file-change demonstration injects telemetry only; it does not create files.");
+        Throws<ArgumentOutOfRangeException>(() => D2SimulationPipe.CreateFixture(Guid.NewGuid(), "arbitrary-command"),
+            "The simulator must reject arbitrary scenario names.");
+        return Task.CompletedTask;
+    }
+
+    [SupportedOSPlatform("windows")]
     private static async Task PowerShellConfigurationHealth()
     {
         await using var source = new PowerShellScriptBlockEventSource();
-        source.SetConfigurationStatus("POWERSHELL_4104_UNAVAILABLE: policy is externally controlled.");
+        source.SetConfigurationStatus(PowerShellScriptBlockPolicy.Classify(null, null));
         var health = source.GetHealth();
         Equal(TelemetryState.Unavailable, health.State, "A watcher that has not started must be reported unavailable.");
-        True(health.Error?.Contains("POWERSHELL_4104_UNAVAILABLE", StringComparison.Ordinal) == true,
+        True(health.Error?.Contains("POWERSHELL_4104_UNCONFIGURED", StringComparison.Ordinal) == true,
             "The policy reason must remain visible in sensor health.");
+    }
+
+    private static Task PowerShellPolicyClassification()
+    {
+        True(PowerShellScriptBlockPolicy.Classify(true, false).StartsWith("POWERSHELL_4104_READY", StringComparison.Ordinal), "Machine policy enabled takes precedence.");
+        True(PowerShellScriptBlockPolicy.Classify(false, true).StartsWith("POWERSHELL_4104_DISABLED", StringComparison.Ordinal), "Machine policy disabled takes precedence over user policy.");
+        True(PowerShellScriptBlockPolicy.Classify(null, true).StartsWith("POWERSHELL_4104_READY", StringComparison.Ordinal), "Enabled user policy is reported ready.");
+        True(PowerShellScriptBlockPolicy.Classify(null, false).StartsWith("POWERSHELL_4104_DISABLED", StringComparison.Ordinal), "Disabled user policy is reported accurately.");
+        True(PowerShellScriptBlockPolicy.Classify(null, null).StartsWith("POWERSHELL_4104_UNCONFIGURED", StringComparison.Ordinal), "Missing policy is reported without writing it.");
+        True(PowerShellScriptBlockPolicy.Classify(null, null, accessDenied: true).StartsWith("POWERSHELL_4104_ACCESS_DENIED", StringComparison.Ordinal), "Unreadable policy is distinguishable from missing policy.");
+        return Task.CompletedTask;
     }
 
     private static Task NormalizeDefenderEvents()
@@ -907,10 +961,27 @@ internal static class Demon2Checks
             }
             finally
             {
-                SqliteConnection.ClearAllPools();
-                if (File.Exists(dbPath)) File.Delete(dbPath);
-                if (File.Exists(dbPath + "-wal")) File.Delete(dbPath + "-wal");
-                if (File.Exists(dbPath + "-shm")) File.Delete(dbPath + "-shm");
+                for (var attempt = 0; attempt < 10; attempt++)
+                {
+                    SqliteConnection.ClearAllPools();
+                    try
+                    {
+                        if (File.Exists(dbPath)) File.Delete(dbPath);
+                        if (File.Exists(dbPath + "-wal")) File.Delete(dbPath + "-wal");
+                        if (File.Exists(dbPath + "-shm")) File.Delete(dbPath + "-shm");
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        if (attempt == 9) break; // Ignore transient external Windows scanner/indexer locks on %TEMP% cleanup.
+                        if (attempt == 2)
+                        {
+                            GC.Collect();
+                            GC.WaitForPendingFinalizers();
+                        }
+                        await Task.Delay(100);
+                    }
+                }
             }
 
             if (definition.Id == "D2-043")

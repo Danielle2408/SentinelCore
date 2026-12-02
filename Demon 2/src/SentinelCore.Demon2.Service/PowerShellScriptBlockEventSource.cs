@@ -62,7 +62,8 @@ public sealed class PowerShellScriptBlockEventSource(string? bookmarkXml = null)
 
     public EventSourceHealth GetHealth()
     {
-        var configurationUnavailable = _configurationStatus?.StartsWith("POWERSHELL_4104_UNAVAILABLE", StringComparison.Ordinal) == true;
+        var configurationUnavailable = _configurationStatus is not null
+            && !_configurationStatus.StartsWith("POWERSHELL_4104_READY", StringComparison.Ordinal);
         var activeError = _error ?? (configurationUnavailable ? _configurationStatus : null);
         var state = TelemetryHealthMonitor.ClassifySourceState(_watcher?.Enabled == true, activeError);
         return new(state, Interlocked.Read(ref _dropped), activeError, _lastEventUtc,

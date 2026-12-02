@@ -7,16 +7,22 @@ using SentinelCore.Demon2.Core;
 
 namespace SentinelCore.Demon2.Service;
 
-/// <summary>Accepts one fixed harmless fixture from the same Windows user; it never accepts commands or event XML.</summary>
+/// <summary>Accepts only two fixed, harmless fixtures from the same Windows user; it never accepts commands or event XML.</summary>
 [SupportedOSPlatform("windows")]
 internal sealed class D2SimulationPipe(CombinedWindowsSecurityEventSource source, NamedPipeInterDaemonBus bus)
 {
     public const string PipeName = "SentinelCore.D2.Simulator";
-    private const string Scenario = "download-script-network";
+    public const string DownloadScriptNetworkScenario = "download-script-network";
+    public const string RapidFileChangeBurstScenario = "rapid-file-change-burst";
+    private static readonly IReadOnlySet<string> AllowedScenarios = new HashSet<string>(StringComparer.Ordinal)
+    {
+        DownloadScriptNetworkScenario,
+        RapidFileChangeBurstScenario
+    };
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
-        Console.WriteLine("D2_SIMULATOR_READY | scénario local fixe prêt; aucun événement système ou action réelle généré.");
+        Console.WriteLine("D2_SIMULATOR_READY | scénarios : download-script-network, rapid-file-change-burst | fixtures synthétiques; aucun fichier ni programme réel créé.");
         while (!cancellationToken.IsCancellationRequested)
         {
             await using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
@@ -48,17 +54,19 @@ internal sealed class D2SimulationPipe(CombinedWindowsSecurityEventSource source
                     await writer.WriteLineAsync(health).ConfigureAwait(false);
                     continue;
                 }
-                if (request is not { Type: "RUN_DEMO", ScenarioId: Scenario } || !Guid.TryParse(request.CorrelationId, out var correlationId))
+                if (request is not { Type: "RUN_DEMO", ScenarioId: { } scenarioId }
+                    || !AllowedScenarios.Contains(scenarioId)
+                    || !Guid.TryParse(request.CorrelationId, out var correlationId))
                 {
                     Console.WriteLine("D2_SIMULATOR_REJECTED | requête hors du scénario autorisé.");
                     await writer.WriteLineAsync("{\"accepted\":false,\"error\":\"REQUEST_NOT_ALLOWED\"}").ConfigureAwait(false);
                     continue;
                 }
 
-                var records = CreateFixture(correlationId);
+                var records = CreateFixture(correlationId, scenarioId);
                 await source.InjectSyntheticAsync(records, cancellationToken).ConfigureAwait(false);
-                Console.WriteLine($"D2_SIMULATOR_ACCEPTED | correlationId={correlationId:N} | events={records.Count}.");
-                var response = JsonSerializer.Serialize(new { accepted = true, correlationId = correlationId.ToString("N"), scenario = Scenario });
+                Console.WriteLine($"D2_SIMULATOR_ACCEPTED | scenario={scenarioId} | correlationId={correlationId:N} | events={records.Count} | synthetic=true.");
+                var response = JsonSerializer.Serialize(new { accepted = true, correlationId = correlationId.ToString("N"), scenario = scenarioId, synthetic = true });
                 await writer.WriteLineAsync(response).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is JsonException or IOException or ArgumentException)
@@ -91,7 +99,15 @@ internal sealed class D2SimulationPipe(CombinedWindowsSecurityEventSource source
         return read == 0 ? -1 : one[0];
     }
 
-    private static IReadOnlyList<SysmonRecord> CreateFixture(Guid correlationId)
+    internal static IReadOnlyList<SysmonRecord> CreateFixture(Guid correlationId, string scenarioId)
+        => scenarioId switch
+        {
+            DownloadScriptNetworkScenario => CreateDownloadScriptNetworkFixture(correlationId),
+            RapidFileChangeBurstScenario => CreateRapidFileChangeBurstFixture(correlationId),
+            _ => throw new ArgumentOutOfRangeException(nameof(scenarioId), "Scénario D2 absent de la liste autorisée.")
+        };
+
+    private static IReadOnlyList<SysmonRecord> CreateDownloadScriptNetworkFixture(Guid correlationId)
     {
         var now = DateTimeOffset.UtcNow;
         var processGuid = correlationId.ToString("N");
@@ -99,22 +115,40 @@ internal sealed class D2SimulationPipe(CombinedWindowsSecurityEventSource source
         var fictionalPath = $@"C:\SentinelCore-Simulation\{correlationId:N}.ps1";
         return
         [
-            MakeEvent(15, now.AddSeconds(-2), $"{fictionalPath}:Zone.Identifier", null, null, null, processGuid, processId),
+            MakeEvent(15, now.AddSeconds(-2), $"{fictionalPath}:Zone.Identifier", null, null, null, processGuid, processId,
+                "simulation locale bénigne : téléchargement fictif suivi d’un script et d’une connexion fictive"),
             MakeEvent(1, now.AddSeconds(-1), null, @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-                @"C:\Windows\explorer.exe", null, processGuid, processId),
+                @"C:\Windows\explorer.exe", null, processGuid, processId,
+                "simulation locale bénigne : téléchargement fictif suivi d’un script et d’une connexion fictive"),
             MakeEvent(3, now, null, @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-                null, "simulation.invalid", processGuid, processId)
+                null, "simulation.invalid", processGuid, processId,
+                "simulation locale bénigne : téléchargement fictif suivi d’un script et d’une connexion fictive")
         ];
     }
 
+    private static IReadOnlyList<SysmonRecord> CreateRapidFileChangeBurstFixture(Guid correlationId)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var processGuid = correlationId.ToString("N");
+        var processId = Random.Shared.Next(40_000, 60_000);
+        var description = "simulation locale bénigne : rafale synthétique de 30 changements de fichiers, sans écriture réelle";
+        return Enumerable.Range(0, 30)
+            .Select(index => MakeEvent(11, now.AddMilliseconds(index * 150),
+                $@"C:\SentinelCore-Simulation\fichier-inoffensif-{index:D2}.txt",
+                @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                @"C:\Windows\explorer.exe", null, processGuid, processId, description))
+            .ToArray();
+    }
+
     private static SysmonRecord MakeEvent(int eventId, DateTimeOffset timestamp, string? targetFilename,
-        string? image, string? parentImage, string? destinationHost, string processGuid, int processId)
+        string? image, string? parentImage, string? destinationHost, string processGuid, int processId,
+        string fixtureDescription)
     {
         XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
         var fields = new List<(string Name, string Value)>
         {
             ("ProcessGuid", processGuid), ("ProcessId", processId.ToString()), ("FixtureSynthetic", "true"),
-            ("FixtureDescription", "simulation locale bénigne : téléchargement fictif suivi d’un script et d’une connexion fictive")
+            ("FixtureDescription", fixtureDescription)
         };
         if (targetFilename is not null) fields.Add(("TargetFilename", targetFilename));
         if (image is not null) fields.Add(("Image", image));

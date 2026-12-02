@@ -22,7 +22,7 @@ internal static class Program
         Console.SetError(log);
         try
         {
-            var scriptBlockLogging = EnsurePowerShellScriptBlockLogging();
+            var scriptBlockLogging = ReadPowerShellScriptBlockLoggingStatus();
             Console.WriteLine(scriptBlockLogging);
             var databasePath = Path.Combine(root, "events.sqlite");
             var retentionDays = int.TryParse(Environment.GetEnvironmentVariable("SENTINELCORE_D2_RETENTION_DAYS"), out var configuredDays) ? configuredDays : 7;
@@ -56,31 +56,29 @@ internal static class Program
         finally { Console.SetError(previousError); }
     }
 
-    private static string EnsurePowerShellScriptBlockLogging()
+    private static string ReadPowerShellScriptBlockLoggingStatus()
     {
         if (!Environment.UserInteractive)
-            return "POWERSHELL_4104_UNAVAILABLE: D2 runs outside an interactive user session; script-block policy was not changed.";
+            return "POWERSHELL_4104_UNCONFIGURED: D2 runs outside an interactive user session; policy remains managed by Windows.";
 
         const string policySubKey = @"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging";
-        using var machinePolicy = Registry.LocalMachine.OpenSubKey(policySubKey, writable: false);
-        if (machinePolicy?.GetValue("EnableScriptBlockLogging") is int machineValue)
-        {
-            if (machineValue == 1) return "POWERSHELL_4104_READY: enabled by computer policy.";
-            if (machineValue == 0) return "POWERSHELL_4104_UNAVAILABLE: disabled by computer policy; D2 did not override it.";
-        }
-
         try
         {
-            using var userPolicy = Registry.CurrentUser.CreateSubKey(policySubKey, writable: true);
-            if (userPolicy is null) return "POWERSHELL_4104_UNAVAILABLE: current-user policy could not be opened.";
-            userPolicy.SetValue("EnableScriptBlockLogging", 1, RegistryValueKind.DWord);
-            return "POWERSHELL_4104_READY: enabled for the current Windows user. Windows records script-block contents in its native log; D2 stores only indicator categories.";
+            using var machinePolicy = Registry.LocalMachine.OpenSubKey(policySubKey, writable: false);
+            var machineValue = ReadPolicyValue(machinePolicy);
+            if (machineValue is not null) return PowerShellScriptBlockPolicy.Classify(machineValue, null);
+
+            using var userPolicy = Registry.CurrentUser.OpenSubKey(policySubKey, writable: false);
+            return PowerShellScriptBlockPolicy.Classify(null, ReadPolicyValue(userPolicy));
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
         {
-            return $"POWERSHELL_4104_UNAVAILABLE: current-user policy could not be enabled ({ex.GetType().Name}).";
+            return PowerShellScriptBlockPolicy.Classify(null, null, accessDenied: true);
         }
     }
+
+    private static bool? ReadPolicyValue(RegistryKey? policy)
+        => policy?.GetValue("EnableScriptBlockLogging") is int value ? value == 1 : null;
 
     private static string? ParseDataDirectory(string[] args)
     {
